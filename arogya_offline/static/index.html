@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
+    <title>Arogya • Offline AI Mental Health &amp; Voice Companion</title>
+    <link rel="stylesheet" href="/static/fonts/fonts.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=5.4.0">
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#000000">
+    <link rel="apple-touch-icon" href="/static/assets/icon-192.png">
+</head>
+<body>
+    <!-- Offline Static Crisis Safety Helpline Banner -->
+    <div id="crisisModal" class="crisis-modal-overlay hidden">
+        <div class="crisis-card">
+            <div class="crisis-header">
+                <div>
+                    <h3>Confidential Support Resources (Offline Directory)</h3>
+                    <p style="font-size:12.5px; color:var(--text-secondary); margin-top:4px;">Free, confidential support numbers available 24/7 across India:</p>
+                </div>
+                <button id="closeCrisisBtn" class="crisis-close-btn" title="Dismiss" type="button">✕</button>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:10px;">
+                <a href="tel:14416" style="padding:12px 14px; border-radius:12px; border:1px solid var(--border-base); color:var(--text-primary); text-decoration:none; display:flex; justify-content:space-between;">
+                    <strong>Tele-MANAS (Govt. of India 24/7 Toll-Free)</strong>
+                    <span class="tabular-num">14416</span>
+                </a>
+                <a href="tel:18005990019" style="padding:12px 14px; border-radius:12px; border:1px solid var(--border-base); color:var(--text-primary); text-decoration:none; display:flex; justify-content:space-between;">
+                    <strong>KIRAN Mental Health Support</strong>
+                    <span class="tabular-num">1800-599-0019</span>
+                </a>
+            </div>
+        </div>
+    </div>
+
+    <!-- Guided Calming Grounding Overlay (Box 4-4-4-4 & 4-7-8) -->
+    <div id="groundingModal" class="grounding-modal-overlay hidden">
+        <div class="grounding-container">
+            <div class="grounding-header">
+                <div>
+                    <span class="session-category" id="groundingModeBadge">BOX 4-4-4-4 • DEEP RELAXATION</span>
+                    <h3 style="margin-top:4px;">Guided Grounding Breath</h3>
+                </div>
+                <button id="closeGroundingBtn" class="crisis-close-btn" title="Exit Exercise" type="button">✕</button>
+            </div>
+            <div style="display:flex; gap:8px; justify-content:center; margin-bottom:10px;">
+                <button class="btn-quick-starter" id="modeBoxBtn" type="button">Box (4-4-4-4)</button>
+                <button class="btn-quick-starter" id="mode478Btn" type="button">Vagus (4-7-8)</button>
+            </div>
+            <div class="breathing-stage">
+                <div class="breathing-core" id="breathingCore">
+                    <span class="phase-instruction" id="phaseInstruction">Inhale</span>
+                    <span class="phase-countdown tabular-num" id="phaseCountdown">4s</span>
+                </div>
+            </div>
+            <div class="grounding-footer">
+                <span class="cycle-text" id="cycleTrackerText" style="font-size:12px; color:var(--text-secondary);">Cycle 1 of 4</span>
+                <button id="toggleBreathingBtn" class="btn-breathing-action" type="button">Pause Breath</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ChatGPT-Style Immersive Live Voice Modal -->
+    <div id="chatgptVoiceModal" class="chatgpt-voice-modal hidden">
+        <div class="chatgpt-voice-container">
+            <div class="chatgpt-voice-topbar">
+                <div class="voice-topbar-brand">
+                    <div class="brand-symbol">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                    </div>
+                    <div>
+                        <span class="voice-mode-title">Arogya Live Voice</span>
+                        <span class="voice-mode-sub">Natural Voice Conversation</span>
+                    </div>
+                </div>
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <span class="header-score-pill" id="modalToneBadge">Tone: Natural</span>
+                </div>
+            </div>
+
+            <div class="voice-conversation-stream" id="voiceChatStream"></div>
+
+            <div class="chatgpt-voice-floating-orb-area">
+                <div class="chatgpt-orb-container" id="voiceOrbWrapper" title="Tap to interrupt">
+                    <div class="chatgpt-orb-sphere" id="chatgptOrbSphere"></div>
+                </div>
+                <div class="voice-state-pill">
+                    <span class="voice-pulsing-dot"></span>
+                    <span id="modalVoiceStateText">Listening to you...</span>
+                    <span id="modalVocalTelemetry" style="opacity:0.75; font-size:11px;">Ready</span>
+                </div>
+            </div>
+
+            <div id="voiceInlineTypeBar" class="hidden" style="display:flex; gap:8px; margin-bottom:10px;">
+                <input type="text" id="voiceInlineTextInput" placeholder="Type a message..." style="flex:1; padding:10px 14px; border-radius:999px; background:var(--bg-surface); border:1px solid var(--border-base); color:var(--text-primary); outline:none;">
+                <button type="button" id="voiceInlineSendBtn" class="btn-send">→</button>
+            </div>
+
+            <div class="chatgpt-voice-floating-dock">
+                <button type="button" id="voiceDockTypeBtn" class="btn-dock-type">+ Type</button>
+                <button type="button" id="modalMicToggleBtn" class="btn-dock-mute" title="Mute / Unmute">🎙</button>
+                <button type="button" id="endConversationBtn" class="btn-dock-close" title="End voice session">✕</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- App Layout -->
+    <div class="app-layout" id="appLayout">
+        <!-- LEFT SIDEBAR -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="brand">
+                    <div class="brand-symbol">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                    </div>
+                    <div>
+                        <h1 class="brand-title">Arogya</h1>
+                        <span class="brand-tagline">Personal Companion</span>
+                    </div>
+                </div>
+                <div class="sidebar-header-actions">
+                    <button id="newSessionBtn" class="btn-new-session" type="button">+ New</button>
+                    <button id="closeSidebarBtn" class="close-sidebar-btn" type="button">✕</button>
+                </div>
+            </div>
+
+            <div class="sessions-section">
+                <div class="section-title-row">
+                    <span class="panel-section-label">CONVERSATIONS</span>
+                    <span class="session-count-tag tabular-num" id="sessionCountTag">0</span>
+                </div>
+                <div class="sessions-list" id="sessionsList"></div>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="sidebar-user-card" id="sidebarUserCard">
+                    <div class="sidebar-user-avatar" id="sidebarUserAvatar">G</div>
+                    <div class="sidebar-user-meta">
+                        <span class="sidebar-user-name" id="sidebarUserName">Guest Space</span>
+                        <span class="sidebar-user-status" id="sidebarUserEmail">Private on this device</span>
+                    </div>
+                </div>
+                <a href="/analytics" class="btn-sidebar-analytics" id="sidebarAnalyticsLink">
+                    <span>📈</span>
+                    <span>Longitudinal Analytics ↗</span>
+                </a>
+                <div class="memory-indicator">
+                    <span class="memory-dot"></span>
+                    <span>Private on this device</span>
+                </div>
+            </div>
+        </aside>
+
+        <!-- CENTER STAGE -->
+        <main class="main-stage">
+            <header class="stage-header">
+                <div class="header-left">
+                    <button id="mobileMenuBtn" class="mobile-menu-btn" type="button">☰</button>
+
+                    <div class="user-corner-widget" id="userCornerWidget">
+                        <a href="/login" id="authSignInBtn" class="btn-corner-signin hidden" style="text-decoration:none;">Sign In</a>
+
+                        <div id="userProfileDropdown" class="hidden">
+                            <button id="userProfileBtn" class="btn-corner-user-pill" type="button">
+                                <span id="userAvatarFallback" class="corner-avatar-fallback">U</span>
+                                <span id="userNameLabel">User</span>
+                                <span>▾</span>
+                            </button>
+                            <div id="userProfilePopup" class="user-corner-popup hidden">
+                                <div class="popup-user-card">
+                                    <span id="popupUserAvatarFallback" class="popup-avatar-fallback">U</span>
+                                    <div>
+                                        <span class="popup-user-name" id="popupUserName">User</span>
+                                        <span class="popup-user-email" id="popupUserEmail">Argon2id Protected</span>
+                                    </div>
+                                </div>
+                                <div class="popup-divider"></div>
+                                <button id="exportBackupBtn" class="popup-action-btn" type="button">⬇ Export Profile Backup (.arogya)</button>
+                                <a href="/login" class="popup-action-btn" style="text-decoration:none;">⇄ Switch Local Account</a>
+                                <button id="signOutBtn" class="popup-action-btn" type="button">⎋ Sign Out</button>
+                                <button id="deleteAccountBtn" class="popup-action-btn" type="button" style="color:#ef4444;">🗑 Delete Account</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="header-title-meta">
+                        <span class="session-category">CONVERSATION</span>
+                        <div class="heading-editable-wrap">
+                            <h2 class="session-heading" id="currentSessionTitle">New Conversation</h2>
+                            <button id="editSessionTitleBtn" class="btn-icon-subtle" title="Rename Session" type="button">✎</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="header-menu-container">
+                    <button id="headerMoreMenuBtn" class="btn-header-menu" type="button">☰ Menu</button>
+                    <div id="headerDropdownMenu" class="header-dropdown-menu hidden">
+                        <button id="menuCheckinBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Quick Mood Check-In</span><span class="header-menu-item-desc">2-question daily check-in</span></div>
+                        </button>
+                        <button id="menuInsightsBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Estimated Signals &amp; Scorecard</span><span class="header-menu-item-desc">View evidence drawer</span></div>
+                        </button>
+                        <button id="menuGroundingBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Guided Grounding Breath</span><span class="header-menu-item-desc">Box 4-4-4-4 &amp; Vagus 4-7-8</span></div>
+                        </button>
+                        <a href="/analytics" class="header-menu-item">
+                            <div><span class="header-menu-item-title">Longitudinal Analytics</span><span class="header-menu-item-desc">Multi-session trajectory</span></div>
+                        </a>
+                        <a href="/monitor" class="header-menu-item">
+                            <div><span class="header-menu-item-title">Server Activity Monitor</span><span class="header-menu-item-desc">Live mobile &amp; guardian sync status</span></div>
+                        </a>
+                        <button id="menuCrisisBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Emergency Helplines</span><span class="header-menu-item-desc">24/7 confidential support numbers</span></div>
+                        </button>
+                        <div class="header-menu-divider"></div>
+                        <button id="menuVoiceSelectorBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Change Voice</span><span class="header-menu-item-desc" id="menuCurrentVoiceLabel">Voice: Indian English (Female)</span></div>
+                        </button>
+                        <button id="menuCompanionNameBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Customize AI Name</span><span class="header-menu-item-desc" id="menuCompanionNameLabel">Companion: Arogya</span></div>
+                        </button>
+                        <button id="menuThemeBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Appearance</span><span class="header-menu-item-desc">Switch Light / Dark Theme</span></div>
+                        </button>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Sound & Tone Ribbon -->
+            <div class="voice-ribbon-bar">
+                <div class="voice-ribbon-left">
+                    <div class="voice-waveform-wrap">
+                        <canvas id="waveformCanvas" width="220" height="34"></canvas>
+                    </div>
+                    <span class="voice-status-caption" id="orbCaption">Ready</span>
+                    <span class="voice-tone-pill hidden" id="voiceTonePill">Tone: Natural</span>
+                </div>
+                <div class="mic-meter-box">
+                    <span>🎙</span>
+                    <div class="mic-meter-bar-track"><div class="mic-meter-bar-fill" id="micMeterFill"></div></div>
+                    <span class="tabular-num" id="micMeterStatus">Standby</span>
+                </div>
+            </div>
+
+            <!-- Chat Stream -->
+            <div class="chat-stream" id="chatStream">
+                <div class="chat-welcome-card" id="chatWelcomeCard">
+                    <div class="welcome-symbol-halo">
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                    </div>
+                    <div class="welcome-badge">
+                        <span class="welcome-pulse-dot"></span>
+                        <span>Arogya • Safe, Private &amp; 100% Offline</span>
+                    </div>
+                    <h2 class="welcome-greeting-title" id="welcomeUserGreeting">Welcome to Arogya</h2>
+                    <p class="welcome-greeting-desc">
+                        Hey! Hang out, chat freely, vent, or hop on a quick call — running 100% offline right on your machine with zero cloud tracking.
+                    </p>
+                    <div class="welcome-action-suggestions">
+                        <button type="button" class="btn-quick-starter" onclick="handleQuickStarter('Nothing much going on today — start a fun random chat with me.')">☕ Nothing much — start a random chat</button>
+                        <button type="button" class="btn-quick-starter" onclick="handleQuickStarter('Something annoying happened today, let me tell you about it.')">🗣️ Let me vent about my day</button>
+                        <button type="button" class="btn-quick-starter" onclick="handleQuickStarter('Hey, let\'s debate good food, movies, or music right now.')">🎬 Talk food, movies, or music</button>
+                    </div>
+                    <span class="welcome-prompt-tip">Private conversations stored safely on your device</span>
+                </div>
+            </div>
+
+            <!-- Interaction Dock -->
+            <footer class="interaction-dock">
+                <div class="mic-toolbar">
+                    <div class="mic-select-wrap">
+                        <select id="micDeviceSelect" class="mic-select" title="Microphone Input">
+                            <option value="">Default Microphone</option>
+                        </select>
+                    </div>
+                    <span class="mic-tip-text">Private &amp; stored on this device</span>
+                </div>
+                <div class="dock-container">
+                    <button id="micBtn" class="btn-mic" title="Voice input" type="button">🎙</button>
+                    <div class="text-input-wrap">
+                        <input type="text" id="textInput" placeholder="Speak or type your thoughts in English..." autocomplete="off">
+                        <button id="sendBtn" class="btn-send" title="Send" type="button">→</button>
+                    </div>
+                    <button id="speakerToggleBtn" class="btn-icon" title="Toggle voice playback" type="button">🔊</button>
+                    <button id="startVoiceModeBtn" class="btn-start-voice-circle" title="Open Live Voice Modal" type="button">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                            <rect x="3" y="10" width="2.5" height="4" rx="1.25"/>
+                            <rect x="7.5" y="6" width="2.5" height="12" rx="1.25"/>
+                            <rect x="12" y="3" width="2.5" height="18" rx="1.25"/>
+                            <rect x="16.5" y="7" width="2.5" height="10" rx="1.25"/>
+                            <rect x="21" y="10" width="2.5" height="4" rx="1.25"/>
+                        </svg>
+                    </button>
+                </div>
+            </footer>
+        </main>
+
+        <!-- SLIDE-OVER INSIGHTS DRAWER -->
+        <aside class="insights-drawer" id="insightsDrawer">
+            <div class="drawer-header">
+                <div>
+                    <h3 class="drawer-title">Estimated Emotional Signals</h3>
+                    <span class="drawer-subtitle">Offline Grounded Signals</span>
+                </div>
+                <button id="closeInsightsBtn" class="drawer-close-btn" type="button">✕</button>
+            </div>
+            <div class="score-card">
+                <div class="score-dial-wrap">
+                    <svg class="score-svg" viewBox="0 0 100 100">
+                        <circle class="score-bg-circle" cx="50" cy="50" r="40"></circle>
+                        <circle class="score-progress-circle" id="scoreCircle" cx="50" cy="50" r="40" style="stroke-dashoffset: 62.8;"></circle>
+                    </svg>
+                    <div class="score-value-box"><span id="wellnessScoreNum">75</span><span class="score-max">/100</span></div>
+                </div>
+                <div class="score-summary">
+                    <strong id="wellnessBadge">Grounded &amp; Balanced</strong>
+                    <span id="confidenceBadge">Confidence: Offline Ready</span>
+                    <span id="dominantEmotion">Primary State: Calm</span>
+                </div>
+            </div>
+            <div id="evidenceReasonsList" style="font-size:12.5px; color:var(--text-secondary);">
+                Notes and voice cues appear here automatically as you chat.
+            </div>
+        </aside>
+    </div>
+
+    <!-- Voice Selector Modal -->
+    <div id="voiceSelectorModal" class="voice-selector-modal hidden">
+        <div class="voice-selector-card">
+            <div class="voice-selector-header">
+                <div><h3>Choose Voice</h3><p style="font-size:12px; color:var(--text-secondary);">Natural Indian-English Voice</p></div>
+                <button id="closeVoiceSelectorBtn" class="voice-selector-close-btn" type="button">✕</button>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:8px;">
+                <label style="display:flex; align-items:center; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="offlineVoice" value="en_female" checked>
+                    <span><strong>Indian English (Female)</strong> — Warm companion cadence</span>
+                </label>
+                <label style="display:flex; align-items:center; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="offlineVoice" value="en_male">
+                    <span><strong>Indian English (Male)</strong> — Calm steady cadence</span>
+                </label>
+            </div>
+            <div class="voice-selector-footer">
+                <span style="font-size:12px; color:var(--text-muted);">Stored locally on your device</span>
+                <button type="button" id="confirmVoiceBtn" class="btn-confirm-voice">Done</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Companion Name & Vibe Modal -->
+    <div id="companionNameModal" class="voice-selector-modal hidden">
+        <div class="voice-selector-card" style="max-width:420px;">
+            <div class="voice-selector-header">
+                <div><h3>Companion Personality</h3><p style="font-size:12px; color:var(--text-secondary);">Customize their name and speaking vibe.</p></div>
+                <button id="closeCompanionModalBtn" class="voice-selector-close-btn" type="button">✕</button>
+            </div>
+            <label style="font-size:12px; color:var(--text-secondary); display:block; margin-bottom:6px;">Companion Name</label>
+            <input type="text" id="companionNameInput" placeholder="e.g. Arogya, Maya, Buddy" maxlength="36" style="width:100%; padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary); margin-bottom:12px;">
+            <label style="font-size:12px; color:var(--text-secondary); display:block; margin-bottom:6px;">Relationship Vibe</label>
+            <select id="companionVibeSelect" style="width:100%; padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary); margin-bottom:14px;">
+                <option value="auto">Auto (Match my age &amp; tone)</option>
+                <option value="peer_buddy">Close Friend (Same age / casual)</option>
+                <option value="warm_family">Warm Family / Respectful Close One</option>
+            </select>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" id="saveCompanionModalBtn" class="btn-confirm-voice">Save Changes</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Encrypted Portable Profile Export Modal -->
+    <div id="exportBackupModal" class="voice-selector-modal hidden">
+        <div class="voice-selector-card" style="max-width:440px;">
+            <div class="voice-selector-header">
+                <div><h3>Export Encrypted Backup</h3><p style="font-size:12px; color:var(--text-secondary);">Lock your profile, chats, and memories inside a portable .arogya file.</p></div>
+                <button id="closeExportBackupModalBtn" class="voice-selector-close-btn" type="button">✕</button>
+            </div>
+            <input type="password" id="exportPassphraseInput" placeholder="Enter backup passphrase (min 4 characters)" maxlength="128" style="width:100%; padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary); margin-bottom:10px;">
+            <p id="exportBackupError" style="font-size:12px; color:#ef4444; margin-bottom:10px;" class="hidden"></p>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" id="confirmExportBackupBtn" class="btn-confirm-voice">Download .arogya Backup</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Quick Mood Check-In Modal -->
+    <div id="checkinModal" class="voice-selector-modal hidden">
+        <div class="voice-selector-card" style="max-width:440px;">
+            <div class="voice-selector-header">
+                <div><h3>Quick Mood Check-In</h3><p style="font-size:12px; color:var(--text-secondary);">Takes 10 seconds — helps track your real trend over time.</p></div>
+                <button id="closeCheckinModalBtn" class="voice-selector-close-btn" type="button">✕</button>
+            </div>
+            <label style="font-size:12px; color:var(--text-secondary); display:block; margin-bottom:6px;">1. How are you feeling overall right now? (1 low – 5 great)</label>
+            <div id="checkinMoodOptions" style="display:flex; gap:8px; margin-bottom:14px;">
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="1" style="flex:1; padding:8px 0;">1</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="2" style="flex:1; padding:8px 0;">2</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="3" style="flex:1; padding:8px 0;">3</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="4" style="flex:1; padding:8px 0;">4</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="5" style="flex:1; padding:8px 0;">5</button>
+            </div>
+            <label style="font-size:12px; color:var(--text-secondary); display:block; margin-bottom:6px;">2. How much stress or tension today? (1 calm – 5 high)</label>
+            <div id="checkinStressOptions" style="display:flex; gap:8px; margin-bottom:14px;">
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="1" style="flex:1; padding:8px 0;">1</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="2" style="flex:1; padding:8px 0;">2</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="3" style="flex:1; padding:8px 0;">3</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="4" style="flex:1; padding:8px 0;">4</button>
+                <button type="button" class="btn-quick-starter checkin-scale-btn" data-val="5" style="flex:1; padding:8px 0;">5</button>
+            </div>
+            <input type="text" id="checkinNoteInput" placeholder="Optional quick note (e.g. slept well, rough work day)" maxlength="240" style="width:100%; padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary); margin-bottom:10px;">
+            <p id="checkinStatusMsg" style="font-size:12px; color:var(--text-secondary); margin-bottom:10px;" class="hidden"></p>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" id="saveCheckinBtn" class="btn-confirm-voice">Save Check-In</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/js/app.js?v=5.4.0"></script>
+</body>
+</html>

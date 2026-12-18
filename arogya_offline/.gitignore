@@ -1,0 +1,22 @@
+# Python & Environment
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+venv/
+.env
+
+# Large Model Weights & Caches
+models/**
+!models/.gitkeep
+
+# User Databases & Runtime Audio
+data/**
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+audio_cache/
+logs/
+*.log

@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Arogya • Offline Local Sign In</title>
+    <link rel="stylesheet" href="/static/fonts/fonts.css">
+    <link rel="stylesheet" href="/static/css/login.css?v=2.1.0">
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#0a0a0c">
+</head>
+<body>
+    <div class="login-page-root">
+        <header class="login-page-nav">
+            <a href="/" class="login-nav-brand">
+                <div class="brand-heart-glyph">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+                </div>
+                <div>
+                    <span class="brand-nav-title">Arogya</span>
+                    <span class="brand-nav-sub">Private Companion</span>
+                </div>
+            </a>
+            <a href="/" class="btn-nav-back">← Back to Chat</a>
+        </header>
+
+        <main class="login-stage-container">
+            <div class="sliding-card" id="slidingCard">
+                <div class="forms-track">
+                    <!-- LOGIN PANEL -->
+                    <div class="form-panel form-panel-login" id="loginPanel">
+                        <div class="status-indicator-tag"><span>● Private Local Vault</span></div>
+                        <div>
+                            <h2 class="form-title">Welcome Back</h2>
+                            <p class="form-subtitle">Sign in privately on your local machine — zero internet required.</p>
+                        </div>
+
+                        <div class="form-action-body">
+                            <div id="existingProfilesList" class="profile-pills-wrap"></div>
+                            <div class="input-field-group">
+                                <label for="localUsernameInput" class="input-label">Profile Name</label>
+                                <input type="text" id="localUsernameInput" class="text-input" placeholder="e.g. Logesh" maxlength="64" autocomplete="username">
+                            </div>
+                            <div class="input-field-group">
+                                <label for="localPasswordInput" class="input-label">Password / PIN (optional if quick profile)</label>
+                                <input type="password" id="localPasswordInput" class="text-input" placeholder="Enter PIN or password" maxlength="128" autocomplete="current-password">
+                            </div>
+                            <button type="button" id="btnLocalLogin" class="btn-primary-dark">Sign In Locally</button>
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                <div class="offline-trust-badge">
+                                    <span>🔒 Encrypted Local Lock</span>
+                                </div>
+                                <button type="button" id="toggleImportBackupBtn" class="btn-link-switch" style="font-size:12px;">↑ Import .arogya Backup</button>
+                            </div>
+                            <div id="importBackupPanel" class="hidden" style="border:1px solid #e4e4e7; border-radius:12px; padding:12px; background:#fafafa; display:flex; flex-direction:column; gap:8px;">
+                                <input type="file" id="importBackupFileInput" accept=".arogya" style="font-size:12px;">
+                                <input type="password" id="importBackupPassphraseInput" class="text-input" placeholder="Backup passphrase" style="height:36px;">
+                                <button type="button" id="btnImportBackup" class="btn-primary-dark" style="height:36px; font-size:12.5px;">Restore Profile &amp; Sign In</button>
+                            </div>
+                        </div>
+
+                        <p class="form-switch-prompt">
+                            New to Arogya? <button type="button" class="btn-link-switch" id="btnSwitchToSignUp">Create Profile</button>
+                        </p>
+                    </div>
+
+                    <!-- SIGN UP PANEL -->
+                    <div class="form-panel form-panel-signup" id="signupPanel">
+                        <div class="status-indicator-tag"><span>● Create Offline Profile</span><span id="accountSlotsBadge" style="margin-left:8px;opacity:0.8;"></span></div>
+                        <div>
+                            <h2 class="form-title">Create Your Space</h2>
+                            <p class="form-subtitle">Private conversational memory stored locally on your device.</p>
+                        </div>
+
+                        <div class="form-action-body">
+                            <div class="input-field-group">
+                                <label for="signupPreferredNameInput" class="input-label">Preferred Name</label>
+                                <input type="text" id="signupPreferredNameInput" class="text-input" placeholder="e.g. Maya" maxlength="36" autocomplete="off">
+                            </div>
+                            <div class="input-field-group">
+                                <label for="signupPasswordInput" class="input-label">Protect with Password / PIN (Recommended)</label>
+                                <input type="password" id="signupPasswordInput" class="text-input" placeholder="Leave blank for 1-tap quick profile" maxlength="128" autocomplete="new-password">
+                            </div>
+                            <button type="button" id="btnLocalSignup" class="btn-primary-dark">Create Offline Account</button>
+                        </div>
+
+                        <p class="form-switch-prompt">
+                            Already have a profile? <button type="button" class="btn-link-switch" id="btnSwitchToLogin">Login</button>
+                        </p>
+                    </div>
+                </div>
+
+                <!-- DARK SLIDING OVERLAY -->
+                <div class="dark-overlay-slider" id="darkOverlaySlider">
+                    <div class="overlay-content overlay-content-login">
+                        <div class="overlay-brand-badge">
+                            <div class="overlay-heart-icon">♥</div>
+                            <div>
+                                <span class="overlay-brand-title">Arogya Offline</span>
+                                <span class="overlay-brand-tag">Always Here. Always Private.</span>
+                            </div>
+                        </div>
+                        <div>
+                            <h1 class="overlay-hero-title">You're not alone</h1>
+                            <p class="overlay-hero-desc">Your Indian-English voice companion runs completely locally on your hardware.</p>
+                        </div>
+                        <img src="/static/assets/companion_login.svg" alt="Voice Waveform Companion" class="overlay-art-img">
+                        <div class="overlay-features-grid">
+                            <div class="feature-item">✓ 100% Air-Gapped</div>
+                            <div class="feature-item">✓ Private PIN Lock</div>
+                            <div class="feature-item">✓ Zero Cloud Tracking</div>
+                            <div class="feature-item">✓ Instant Local Boot</div>
+                        </div>
+                    </div>
+
+                    <div class="overlay-content overlay-content-signup">
+                        <div class="overlay-brand-badge">
+                            <div class="overlay-heart-icon">♥</div>
+                            <div>
+                                <span class="overlay-brand-title">Arogya Offline</span>
+                                <span class="overlay-brand-tag">Private Local Memory</span>
+                            </div>
+                        </div>
+                        <div>
+                            <p class="overlay-quote-callout">“Small conversations can make a big difference — completely private on your own PC.”</p>
+                        </div>
+                        <img src="/static/assets/companion_signup.svg" alt="Private Companion Connection" class="overlay-art-img">
+                        <div class="overlay-features-grid">
+                            <div class="feature-item">✓ Separate Profiles</div>
+                            <div class="feature-item">✓ Instant Startup</div>
+                            <div class="feature-item">✓ Offline App</div>
+                            <div class="feature-item">✓ Static Helplines</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <div id="loginToast" class="login-toast hidden"><span id="toastMessage"></span></div>
+    </div>
+
+    <script src="/static/js/login.js?v=2.1.0"></script>
+</body>
+</html>

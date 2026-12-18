@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Arogya • Longitudinal Wellness Analytics</title>
+    <link rel="stylesheet" href="/static/fonts/fonts.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=5.4.0">
+    <link rel="stylesheet" href="/static/css/analytics.css?v=5.4.0">
+</head>
+<body class="analytics-body">
+    <div class="analytics-shell">
+        <header class="analytics-header">
+            <div class="header-left">
+                <a href="/" class="back-btn" title="Back to Conversation">
+                    <span aria-hidden="true">←</span>
+                    <span>Back to Chat</span>
+                </a>
+                <div>
+                    <p class="eyebrow">PRIVATE ON THIS DEVICE</p>
+                    <h1 class="analytics-title">Longitudinal Wellness Analytics</h1>
+                </div>
+            </div>
+            <div class="header-actions">
+                <span id="vaultBadge" class="vault-badge" title="Strictly isolated private profile on this device">
+                    <span class="vault-dot"></span>
+                    <span id="vaultScopeText">Private Space</span>
+                </span>
+                <button id="themeToggleBtn" type="button" class="action-btn secondary" title="Toggle Dark/Light Theme">Theme</button>
+                <button id="exportReportBtn" type="button" class="action-btn primary">Export Report (.md)</button>
+            </div>
+        </header>
+
+        <section class="kpi-grid" aria-label="Wellness Key Metrics">
+            <article class="kpi-card">
+                <div class="kpi-label">Total Sessions</div>
+                <div id="kpiSessions" class="kpi-value tabular-num">—</div>
+                <div id="kpiMemoriesSub" class="kpi-sub">0 remembered details</div>
+            </article>
+            <article class="kpi-card">
+                <div class="kpi-label">Baseline Wellness</div>
+                <div id="kpiWellness" class="kpi-value tabular-num">—</div>
+                <div id="kpiTrendDelta" class="kpi-sub">Calculated from grounded evidence</div>
+            </article>
+            <article class="kpi-card">
+                <div class="kpi-label">Voice Pitch Stability</div>
+                <div id="kpiSemitones" class="kpi-value tabular-num">—</div>
+                <div id="kpiVoiceMetaSub" class="kpi-sub">Avg semitone variance (spoken calls)</div>
+            </article>
+            <article class="kpi-card">
+                <div class="kpi-label">Memories &amp; Check-Ins</div>
+                <div id="kpiVaultCount" class="kpi-value tabular-num">—</div>
+                <div id="kpiGroundingSub" class="kpi-sub">0 breath sessions · 0 check-ins</div>
+            </article>
+        </section>
+
+        <section class="analytics-grid">
+            <article class="panel-card chart-card">
+                <div class="panel-head">
+                    <div>
+                        <h2>Wellness Trajectory &amp; Baseline</h2>
+                        <p class="panel-sub">Grounded 0–100 score across recorded sessions</p>
+                    </div>
+                    <span id="trajectoryPointBadge" class="pill-badge">0 pts</span>
+                </div>
+                <div class="canvas-wrap">
+                    <canvas id="trendCanvas" aria-label="Wellness score trend chart"></canvas>
+                    <div id="chartEmptyState" class="empty-state hidden">Start a few chat or voice sessions to plot your wellness trajectory.</div>
+                </div>
+            </article>
+
+            <article class="panel-card">
+                <div class="panel-head">
+                    <div>
+                        <h2>Grounded Symptom Signals</h2>
+                        <p class="panel-sub">7-dimension verbatim-quoted emotional indicators</p>
+                    </div>
+                </div>
+                <div id="symptomList" class="symptom-list">
+                    <div class="empty-state">No grounded symptom markers recorded yet.</div>
+                </div>
+            </article>
+        </section>
+
+        <section class="analytics-grid bottom-grid">
+            <article class="panel-card">
+                <div class="panel-head">
+                    <div>
+                        <h2>Long-Term Profile &amp; Memory</h2>
+                        <p class="panel-sub">Stored privately inside your profile on this device</p>
+                    </div>
+                </div>
+                <div class="profile-blocks">
+                    <div class="profile-block">
+                        <h3>Core Context</h3>
+                        <p id="profileContextText" class="profile-copy">Still getting to know your world.</p>
+                    </div>
+                    <div class="profile-block">
+                        <h3>Personal Facts Remembered</h3>
+                        <div id="profileFactsTags" class="tag-row">
+                            <span class="empty-inline">None recorded yet</span>
+                        </div>
+                    </div>
+                    <div class="profile-block">
+                        <h3>Recurring Themes</h3>
+                        <div id="profileThemesTags" class="tag-row">
+                            <span class="empty-inline">None observed yet</span>
+                        </div>
+                    </div>
+                    <div class="profile-block">
+                        <h3>Effective Coping &amp; Strengths</h3>
+                        <div id="profileStrengthsTags" class="tag-row">
+                            <span class="empty-inline">None noted yet</span>
+                        </div>
+                    </div>
+                    <div class="profile-block">
+                        <h3>Recent Mood Check-Ins</h3>
+                        <div id="recentCheckinsRow" class="tag-row">
+                            <span class="empty-inline">No check-ins logged yet</span>
+                        </div>
+                    </div>
+                </div>
+            </article>
+
+            <article class="panel-card">
+                <div class="panel-head">
+                    <div>
+                        <h2>Chronological Session Log</h2>
+                        <p class="panel-sub">Summary &amp; "Because of What" evaluation rationale</p>
+                    </div>
+                </div>
+                <div id="timelineList" class="timeline-list">
+                    <div class="empty-state">No analyzed sessions yet.</div>
+                </div>
+            </article>
+        </section>
+    </div>
+
+    <script src="/static/js/analytics.js?v=5.4.0"></script>
+</body>
+</html>

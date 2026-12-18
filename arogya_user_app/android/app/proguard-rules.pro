@@ -1,0 +1,5 @@
+-keep class io.flutter.** { *; }
+-keep class com.llfbandit.record.** { *; }
+-keep class xyz.luan.audioplayers.** { *; }
+-dontwarn com.google.android.play.core.**
+-dontwarn java.lang.invoke.StringConcatFactory
