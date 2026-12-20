@@ -1,4 +1,6 @@
-# Arogya — Private AI Companion & Care System (R2–R5 & NFR)
+# Arogya Backend & AI Server — `HWA26-8VRR` (R2–R5 & NFR)
+
+> See the root [`README.md`](../README.md) for visual screenshots & system overview, and [`EVIDENCE.md`](../EVIDENCE.md) for the complete R2–R5 & NFR traceability matrix.
 
 Arogya runs neural AI models and isolated per-user encrypted storage locally on your laptop/desktop server (`c:\chatbot\arogya_offline`), paired with two separate Flutter mobile apps:
 

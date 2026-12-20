@@ -20,6 +20,7 @@ bin/*.exe
 # User Databases & Runtime Audio
 data/**
 !data/.gitkeep
+!data/eval_r2_dataset.json
 *.db
 *.db-wal
 *.db-shm
