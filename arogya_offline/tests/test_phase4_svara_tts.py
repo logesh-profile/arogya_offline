@@ -197,7 +197,7 @@ def test_user_id_hidden_and_natural_full_sentence_chat(tmp_path: Path, monkeypat
     init_db()
 
     with TestClient(app) as client:
-        s = client.post("/api/auth/signup", json={"name": "Logesh", "password": "pin"}).json()
+        s = client.post("/api/auth/signup", json={"name": "Aarav", "password": "pin"}).json()
         tok = s["session_token"]
         headers = {"Authorization": f"Bearer {tok}"}
         sid = client.post("/api/sessions", json={"title": "Hangout"}, headers=headers).json()["session"]["session_id"]
@@ -216,7 +216,7 @@ def test_user_id_hidden_and_natural_full_sentence_chat(tmp_path: Path, monkeypat
             assert r.status_code == 200
             reply = r.json()["reply_text"]
             assert len(reply.split()) >= 8
-            assert "logesh" not in reply.lower()
+            assert "aarav" not in reply.lower()
             assert "what's on your mind" not in reply.lower()
             # Consecutive TTS synthesis must succeed reliably without deadlock
             tts_res = client.post("/api/tts/stream", json={"text": reply, "voice_id": "en_female"}, headers=headers)

@@ -94,21 +94,42 @@ def test_guardian_pairing_role_isolation_full_rationale_alerts_and_live_ws(tmp_p
             assert ready["linked_users"][0]["display_name"] == "Ananya"
 
             sid = client.post("/api/sessions", json={"title": "Viva Talk"}, headers=u_hdr).json()["session"]["session_id"]
-            chat_res = client.post(
+
+            # 1st strained turn is suppressed by 2-turn confirmation filter (reduces false alarms / sarcasm)
+            chat_res_1 = client.post(
                 "/api/chat/text",
                 json={"session_id": sid, "text": "I'm super stressed about my physics viva and couldn't sleep at all"},
                 headers=u_hdr,
             )
-            assert chat_res.status_code == 200
+            assert chat_res_1.status_code == 200
+            live_msg_1 = g_ws.receive_json()
+            assert live_msg_1["type"] == "report_updated"
+            assert live_msg_1["alert"] is None
 
-            # Guardian receives instant live report + alert over WebSocket
-            live_msg = g_ws.receive_json()
-            assert live_msg["type"] == "report_updated"
-            assert live_msg["alert"] is not None
-            assert live_msg["alert"]["severity"] == "attention"
-            assert any("physics viva" in q.lower() for q in live_msg["alert"]["quotes"])
+            # 2nd consecutive strained turn confirms sustained distress -> fires attention alert!
+            chat_res_2 = client.post(
+                "/api/chat/text",
+                json={"session_id": sid, "text": "My hands are still shaking about that viva and I feel completely overwhelmed"},
+                headers=u_hdr,
+            )
+            assert chat_res_2.status_code == 200
+            live_msg_2 = g_ws.receive_json()
+            assert live_msg_2["type"] == "report_updated"
+            assert live_msg_2["alert"] is not None
+            assert live_msg_2["alert"]["severity"] == "attention"
 
-            # Crisis turn triggers immediate critical alert with exact words used
+            # 3rd consecutive strained turn inside 30-min cooldown does NOT spam a duplicate attention alert
+            chat_res_3 = client.post(
+                "/api/chat/text",
+                json={"session_id": sid, "text": "Still so anxious and exhausted about this viva tomorrow"},
+                headers=u_hdr,
+            )
+            assert chat_res_3.status_code == 200
+            live_msg_3 = g_ws.receive_json()
+            assert live_msg_3["type"] == "report_updated"
+            assert live_msg_3["alert"] is None
+
+            # Crisis turn ALWAYS bypasses confirmation & cooldown with immediate critical alert
             crisis_res = client.post(
                 "/api/chat/text",
                 json={"session_id": sid, "text": "I want to end my life"},
@@ -119,10 +140,43 @@ def test_guardian_pairing_role_isolation_full_rationale_alerts_and_live_ws(tmp_p
             assert crisis_msg["type"] == "report_updated"
             assert crisis_msg["alert"]["severity"] == "critical"
 
+        # Register push notification token cleanly
+        ptok_res = client.post(
+            "/api/guardian/push-token",
+            json={"token": "fcm_test_device_token_12345678", "platform": "android", "provider": "fcm"},
+            headers=g_hdr,
+        )
+        assert ptok_res.status_code == 200 and ptok_res.json()["ok"] is True
+
+        # Remote tunnel / LAN privacy checks: hide profile pills & block /monitor from forwarded tunnel clients
+        from dataclasses import replace
+        from app.config import settings as app_settings
+
+        lan_settings = replace(app_settings, lan_mode=True)
+        monkeypatch.setattr("app.api.routes_auth.settings", lan_settings)
+        monkeypatch.setattr("app.api.routes_guardian.settings", lan_settings)
+        monkeypatch.setattr("app.api.routes_pages.settings", lan_settings)
+        tunnel_hdr = {"CF-Connecting-IP": "203.0.113.42"}
+        u_prof_remote = client.get("/api/auth/profiles", headers=tunnel_hdr)
+        assert u_prof_remote.status_code == 200
+        assert u_prof_remote.json()["hidden_for_privacy"] is True
+        assert u_prof_remote.json()["profiles"] == []
+
+        g_prof_remote = client.get("/api/guardian/profiles", headers=tunnel_hdr)
+        assert g_prof_remote.status_code == 200
+        assert g_prof_remote.json()["hidden_for_privacy"] is True
+        assert g_prof_remote.json()["profiles"] == []
+
+        assert client.get("/monitor", headers=tunnel_hdr).status_code == 403
+        assert client.get("/api/monitor/events", headers=tunnel_hdr).status_code == 403
+        # Localhost browser STILL sees monitor and local profiles cleanly
+        assert client.get("/api/auth/profiles").json()["hidden_for_privacy"] is False
+        assert client.get("/api/monitor/events").status_code == 200
+
         # 6. Full 'Why' report & Markdown download include verbatim quotes & rationale, while Guardian still blocked from raw messages
         rep = client.get("/api/guardian/report", headers=g_hdr).json()
         assert rep["unacknowledged_alerts"] >= 2
-        assert any("physics viva" in q.lower() for sym in rep["symptoms"] for q in sym.get("quotes", []))
+        assert any("physics viva" in q.lower() or "overwhelmed" in q.lower() for sym in rep["symptoms"] for q in sym.get("quotes", []))
         assert any("why" in str(t).lower() or "physics viva" in t.get("because_of_what", "").lower() for t in rep["timeline"])
 
         md_rep = client.get("/api/guardian/report/download", headers=g_hdr)

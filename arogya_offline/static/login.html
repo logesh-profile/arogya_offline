@@ -21,7 +21,16 @@
                     <span class="brand-nav-sub">Private Companion</span>
                 </div>
             </a>
-            <a href="/" class="btn-nav-back">← Back to Chat</a>
+            <div style="display:flex; align-items:center; gap:8px;">
+                <select id="loginLangSelect" aria-label="Language" style="padding:6px 8px; border-radius:8px; border:1px solid #d4d4d8; background:#fff; color:#18181b; font-size:12px;">
+                    <option value="auto">Auto (EN/తె/త/हिं)</option>
+                    <option value="en">English</option>
+                    <option value="te">తెలుగు</option>
+                    <option value="ta">தமிழ்</option>
+                    <option value="hi">हिन्दी</option>
+                </select>
+                <a href="/" class="btn-nav-back" data-i18n="back_to_chat">← Back to Chat</a>
+            </div>
         </header>
 
         <main class="login-stage-container">
@@ -31,21 +40,21 @@
                     <div class="form-panel form-panel-login" id="loginPanel">
                         <div class="status-indicator-tag"><span>● Private Local Vault</span></div>
                         <div>
-                            <h2 class="form-title">Welcome Back</h2>
-                            <p class="form-subtitle">Sign in privately on your local machine — zero internet required.</p>
+                            <h2 class="form-title" data-i18n="login_title">Welcome Back</h2>
+                            <p class="form-subtitle" data-i18n="login_sub">Sign in privately on your local machine — zero internet required.</p>
                         </div>
 
                         <div class="form-action-body">
                             <div id="existingProfilesList" class="profile-pills-wrap"></div>
                             <div class="input-field-group">
-                                <label for="localUsernameInput" class="input-label">Profile Name</label>
-                                <input type="text" id="localUsernameInput" class="text-input" placeholder="e.g. Logesh" maxlength="64" autocomplete="username">
+                                <label for="localUsernameInput" class="input-label" data-i18n="login_name_label">Profile Name</label>
+                                <input type="text" id="localUsernameInput" class="text-input" placeholder="e.g. Aarav" maxlength="64" autocomplete="username">
                             </div>
                             <div class="input-field-group">
-                                <label for="localPasswordInput" class="input-label">Password / PIN (optional if quick profile)</label>
+                                <label for="localPasswordInput" class="input-label" data-i18n="login_pass_label">Password / PIN (optional if quick profile)</label>
                                 <input type="password" id="localPasswordInput" class="text-input" placeholder="Enter PIN or password" maxlength="128" autocomplete="current-password">
                             </div>
-                            <button type="button" id="btnLocalLogin" class="btn-primary-dark">Sign In Locally</button>
+                            <button type="button" id="btnLocalLogin" class="btn-primary-dark" data-i18n="login_btn">Sign In Locally</button>
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                                 <div class="offline-trust-badge">
                                     <span>🔒 Encrypted Local Lock</span>
@@ -68,7 +77,7 @@
                     <div class="form-panel form-panel-signup" id="signupPanel">
                         <div class="status-indicator-tag"><span>● Create Offline Profile</span><span id="accountSlotsBadge" style="margin-left:8px;opacity:0.8;"></span></div>
                         <div>
-                            <h2 class="form-title">Create Your Space</h2>
+                            <h2 class="form-title" data-i18n="signup_title">Create Your Space</h2>
                             <p class="form-subtitle">Private conversational memory stored locally on your device.</p>
                         </div>
 
@@ -81,7 +90,7 @@
                                 <label for="signupPasswordInput" class="input-label">Protect with Password / PIN (Recommended)</label>
                                 <input type="password" id="signupPasswordInput" class="text-input" placeholder="Leave blank for 1-tap quick profile" maxlength="128" autocomplete="new-password">
                             </div>
-                            <button type="button" id="btnLocalSignup" class="btn-primary-dark">Create Offline Account</button>
+                            <button type="button" id="btnLocalSignup" class="btn-primary-dark" data-i18n="signup_btn">Create Offline Account</button>
                         </div>
 
                         <p class="form-switch-prompt">
@@ -139,6 +148,7 @@
         <div id="loginToast" class="login-toast hidden"><span id="toastMessage"></span></div>
     </div>
 
+    <script src="/static/i18n.js?v=1.0.0"></script>
     <script src="/static/js/login.js?v=2.1.0"></script>
 </body>
 </html>

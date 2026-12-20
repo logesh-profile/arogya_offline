@@ -3,12 +3,19 @@ __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+.coverage
 venv/
 .env
+*.exe
+*.arogya
+google-services.json
+*firebase*adminsdk*.json
 
 # Large Model Weights & Caches
 models/**
 !models/.gitkeep
+tools/*.exe
+bin/*.exe
 
 # User Databases & Runtime Audio
 data/**

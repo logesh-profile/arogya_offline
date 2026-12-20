@@ -25,6 +25,18 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     document.getElementById("btnImportBackup")?.addEventListener("click", submitBackupImport);
 
+    const langSel = document.getElementById("loginLangSelect");
+    const savedPref = localStorage.getItem("arogya_language_pref") || "auto";
+    if (langSel) {
+        langSel.value = savedPref;
+        langSel.addEventListener("change", () => {
+            const next = langSel.value || "auto";
+            localStorage.setItem("arogya_language_pref", next);
+            window.ArogyaI18n?.applyTranslations(next);
+        });
+    }
+    window.ArogyaI18n?.applyTranslations(savedPref);
+
     loadLocalProfiles();
 });
 

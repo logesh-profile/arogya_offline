@@ -12,7 +12,8 @@ const CORE_ASSETS = [
   '/static/assets/icon-192.png',
   '/static/assets/icon-512.png',
   '/static/assets/companion_login.svg',
-  '/static/assets/companion_signup.svg'
+  '/static/assets/companion_signup.svg',
+  '/static/i18n.js'
 ];
 
 self.addEventListener('install', (event) => {

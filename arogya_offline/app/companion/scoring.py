@@ -43,6 +43,46 @@ _POSITIVE_MOOD_RE = re.compile(
 _LOW_STATES = {"sad", "tired", "exhausted", "anxious", "frustrated", "stressed", "numb", "lonely", "overwhelmed"}
 _HIGH_STATES = {"happy", "excited", "playful", "relaxed", "grateful", "proud", "relieved"}
 
+_CASUAL_QUOTE_BLACKLIST_RE = re.compile(
+    r"^(?:"
+    r"hi(?:\s+(?:bro|bud|man|mate|there|yaar|friend))?|"
+    r"hello(?:\s+\w+)?|hey(?:\s+\w+)?|yo|ok(?:ay)?|k|hmm+|cool|nice|lol|haha+|"
+    r"what(?:'s|\s+is)?\s+(?:ur|your)\s+name\??|"
+    r"who\s+are\s+you\??|"
+    r"(?:yeah|yes|no|nah)?\s*(?:man|bro|bud|yaar)?\s*,?\s*what\s+about\s+(?:u|you)\??|"
+    r"how\s+(?:are|r)\s+(?:u|you)\??|"
+    r"nothing\s+much(?:\s+\w+)?|all\s+good|i(?:'m|\s+am)?\s+(?:fine|good|ok|okay)"
+    r")[.!?\s]*$",
+    re.I,
+)
+
+_SYMPTOM_RELEVANCE_RE = re.compile(
+    r"\b(?:"
+    r"stress\w*|pressur\w*|tens\w*|burnout|burnt|deadline\w*|exam\w*|viva\w*|manager|overload\w*|"
+    r"worr\w*|anxi\w*|nervous\w*|panic\w*|scared|afraid|fear\w*|shak\w*|"
+    r"tired\w*|exhaust\w*|drain\w*|wiped|fatigue\w*|weak\w*|letharg\w*|no\s+energy|empty|"
+    r"sad\w*|depress\w*|heavy|heaviness|cry\w*|tear\w*|heartbrok\w*|miserabl\w*|hopeless\w*|worthless\w*|numb|vanish\w*|down|low|hurt\w*|pain\w*|upset|bad|"
+    r"lone\w*|alone|isolat\w*|nobody|no\s+one|friendless|"
+    r"sleep\w*|insomnia|awake|restless\w*|nightmare\w*|slept|"
+    r"overthink\w*|overwhelm\w*|racing|spiral\w*|spinning|confus\w*|headache|can['’]?t\s+focus|struggl\w*|roughest|rough|tough|hard|"
+    r"suicid\w*|kill\s+myself|end\s+my\s+life|self[- ]harm|hurt\s+myself"
+    r")\b",
+    re.I,
+)
+
+
+def is_meaningful_symptom_quote(dim: str, quote: str) -> bool:
+    """Reject casual small-talk, greetings, and identity questions masquerading as distress evidence."""
+    cleaned = _norm_apostrophes(quote).strip(" \"'.,!?-")
+    if not cleaned or len(cleaned) < 4:
+        return False
+    if _CASUAL_QUOTE_BLACKLIST_RE.match(cleaned):
+        return False
+    if _SYMPTOM_RELEVANCE_RE.search(cleaned):
+        return True
+    # Reject short non-symptom questions / banter (e.g. "what about u?", "whats ur name?")
+    return False
+
 
 def _norm_apostrophes(text: str) -> str:
     return (text or "").replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"').lower()
@@ -91,7 +131,10 @@ def sanitize_evidence_and_compute_wellness(
                     or any(w in transcript_lower for w in quote_clean.split() if len(w) >= 4)
                 )
             )
-            if score > 0 and not is_grounded:
+            if score <= 0:
+                score = 0
+                quote = ""
+            elif not is_grounded or not is_meaningful_symptom_quote(dim, quote):
                 score = 0
                 quote = ""
 
@@ -105,6 +148,8 @@ def sanitize_evidence_and_compute_wellness(
                     score = default_pts
                     quote = m.group(0).strip()
 
+        if score <= 0:
+            quote = ""
         clean_evidence[dim] = {"score": score, "quote": quote}
         total_points += score
 

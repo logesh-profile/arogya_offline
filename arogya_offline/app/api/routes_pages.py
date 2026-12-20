@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
+from app.api.dependencies import is_local_request
 from app.config import settings
 
 router = APIRouter(tags=["pages"])
@@ -26,8 +27,15 @@ def analytics_page():
 
 
 @router.get("/monitor")
-def monitor_page():
+def monitor_page(request: Request):
+    if settings.lan_mode and not is_local_request(request):
+        raise HTTPException(status_code=403, detail="Monitor dashboard is restricted to localhost.")
     return FileResponse(settings.static_dir / "monitor.html")
+
+
+@router.get("/clinician")
+def clinician_page():
+    return FileResponse(settings.static_dir / "clinician.html")
 
 
 @router.get("/manifest.json")

@@ -20,14 +20,20 @@ EMOTION_FACE_MAP = {
 }
 
 
-def extract_acoustic_features(audio_f32: np.ndarray, sample_rate: int = 16000) -> Dict[str, Any]:
-    """Extract lightweight RMS energy, pause ratio, pitch semitone std, and estimated BPM on CPU."""
+def extract_acoustic_features(
+    audio_f32: np.ndarray,
+    sample_rate: int = 16000,
+    transcript: str = "",
+) -> Dict[str, Any]:
+    """Extract RMS energy, pause ratio, pitch semitone std, speech rate (syllables/s), and vocal pace on CPU."""
     if audio_f32.size == 0:
         return {
             "duration": 0.0,
             "rms_energy": 0.0,
             "pause_ratio": 1.0,
             "pitch_semitone_std": None,
+            "speech_rate_sps": 0.0,
+            "speech_rate_wpm": 0,
             "bpm": 66,
             "is_valid_speech": False,
         }
@@ -39,6 +45,7 @@ def extract_acoustic_features(audio_f32: np.ndarray, sample_rate: int = 16000) -
     frame_len = max(1, int(0.03 * sample_rate))
     n_frames = audio_f32.size // frame_len
     pause_ratio = 0.0
+    frame_rms = np.zeros(0, dtype=np.float32)
     if n_frames > 0:
         frames = audio_f32[: n_frames * frame_len].reshape(n_frames, frame_len)
         frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
@@ -77,6 +84,27 @@ def extract_acoustic_features(audio_f32: np.ndarray, sample_rate: int = 16000) -
             semitones = 12.0 * np.log2(f0_arr / med)
             semitone_std = round(float(np.std(semitones)), 2)
 
+    # Estimate syllable-onset speech rate (syllables/sec across voiced duration) on CPU
+    speech_rate_sps = 0.0
+    voiced_s = max(0.25, duration * (1.0 - pause_ratio))
+    if rms >= 0.008 and audio_f32.size >= int(0.25 * sample_rate):
+        hop = max(1, int(0.02 * sample_rate))  # 20ms envelope (~50 Hz)
+        env_n = audio_f32.size // hop
+        if env_n >= 5:
+            env = np.sqrt(np.mean(audio_f32[: env_n * hop].reshape(env_n, hop) ** 2, axis=1))
+            thresh = max(0.010, float(np.percentile(env, 45)) * 1.15, rms * 0.42)
+            syllable_peaks = 0
+            last_peak = -5  # min ~100ms between syllable nuclei
+            for idx in range(1, env_n - 1):
+                if env[idx] >= thresh and env[idx] >= env[idx - 1] and env[idx] > env[idx + 1]:
+                    if (idx - last_peak) >= 5:
+                        syllable_peaks += 1
+                        last_peak = idx
+            speech_rate_sps = round(min(9.0, syllable_peaks / voiced_s), 2)
+
+    words_n = len((transcript or "").split())
+    speech_rate_wpm = int(round((words_n / (voiced_s / 60.0)))) if words_n > 0 else int(round(speech_rate_sps * 40.0))
+
     # Derive calm-vs-arousal BPM estimate cleanly from speech energy & pause density
     arousal = min(1.0, max(0.0, (rms * 7.5) + ((1.0 - pause_ratio) * 0.3)))
     bpm = int(round(62 + arousal * 28))
@@ -86,6 +114,8 @@ def extract_acoustic_features(audio_f32: np.ndarray, sample_rate: int = 16000) -
         "rms_energy": round(rms, 4),
         "pause_ratio": pause_ratio,
         "pitch_semitone_std": semitone_std,
+        "speech_rate_sps": speech_rate_sps,
+        "speech_rate_wpm": speech_rate_wpm,
         "bpm": bpm,
         "is_valid_speech": bool(duration >= 0.35 and rms >= 0.008),
     }

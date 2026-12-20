@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Arogya • Counsellor &amp; Admin Portal</title>
+    <link rel="stylesheet" href="/static/fonts/fonts.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=5.4.0">
+    <link rel="stylesheet" href="/static/css/analytics.css?v=5.4.0">
+</head>
+<body class="analytics-body">
+    <div class="analytics-shell">
+        <header class="analytics-header">
+            <div class="header-left">
+                <a href="/" class="back-btn">
+                    <span aria-hidden="true">←</span>
+                    <span>Back</span>
+                </a>
+                <div>
+                    <p class="eyebrow">ROLE-PROTECTED CLINICAL &amp; AUDIT PORTAL</p>
+                    <h1 class="analytics-title">Counsellor &amp; Admin Review</h1>
+                </div>
+            </div>
+            <div class="header-actions">
+                <span id="roleBadge" class="vault-badge">
+                    <span class="vault-dot"></span>
+                    <span id="roleText">Not Signed In</span>
+                </span>
+                <button id="signOutStaffBtn" type="button" class="action-btn secondary hidden">Sign Out</button>
+            </div>
+        </header>
+
+        <main>
+        <article id="staffAuthCard" class="panel-card" style="max-width:480px; margin:20px auto;">
+            <div class="panel-head">
+                <div>
+                    <h2>Staff Sign In (Counsellor / Admin)</h2>
+                    <p class="panel-sub">Strictly role-checked (user and guardian tokens receive 403).</p>
+                </div>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:10px;">
+                <input id="staffName" type="text" aria-label="Staff name" placeholder="Staff name (e.g. Dr. Kavya)" style="padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary);">
+                <input id="staffPass" type="password" aria-label="Password or PIN" placeholder="Password / PIN" style="padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary);">
+                <select id="staffRole" aria-label="Staff Role" style="padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary);">
+                    <option value="counsellor">Counsellor Role</option>
+                    <option value="admin">Admin Role</option>
+                </select>
+                <p id="staffErr" style="font-size:12.5px; color:#ef4444;" class="hidden"></p>
+                <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                    <button id="staffLoginBtn" type="button" class="action-btn primary">Sign In</button>
+                    <button id="staffSignupBtn" type="button" class="action-btn secondary">Register Staff Account</button>
+                </div>
+            </div>
+        </article>
+
+        <section id="portalWorkspace" class="hidden" style="display:flex; flex-direction:column; gap:18px;">
+            <article class="panel-card">
+                <div class="panel-head">
+                    <div>
+                        <h2>Flagged Sessions &amp; Escalation Queue</h2>
+                        <p class="panel-sub">Displays risk triggers, verbatim quotes, consent snapshots &amp; trusted-contact email delivery status (private chat histories remain hidden).</p>
+                    </div>
+                    <button id="refreshFlaggedBtn" type="button" class="action-btn secondary">Refresh</button>
+                </div>
+                <div id="flaggedList" class="timeline-list">
+                    <div class="empty-state">No flagged escalations yet.</div>
+                </div>
+            </article>
+
+            <article id="auditCard" class="panel-card hidden">
+                <div class="panel-head">
+                    <div>
+                        <h2>Admin Security Audit Trail</h2>
+                        <p class="panel-sub">Immutable record of logins, RBAC 403 blocks, 429 rate limits, consent changes, audio disposal &amp; escalations.</p>
+                    </div>
+                    <button id="refreshAuditBtn" type="button" class="action-btn secondary">Refresh Audit Logs</button>
+                </div>
+                <div id="auditList" class="timeline-list" style="max-height:420px; overflow-y:auto;">
+                    <div class="empty-state">No audit logs recorded yet.</div>
+                </div>
+            </article>
+        </section>
+        </main>
+    </div>
+
+    <script>
+        (function () {
+            let staffToken = localStorage.getItem("arogya_staff_token") || "";
+            const authHeaders = () => staffToken ? { "Authorization": `Bearer ${staffToken}`, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
+
+            function showErr(msg) {
+                const el = document.getElementById("staffErr");
+                if (!el) return;
+                let text = "";
+                if (Array.isArray(msg)) {
+                    text = msg.map((m) => (m && m.msg ? m.msg : String(m))).join(" · ");
+                } else if (msg && typeof msg === "object") {
+                    text = msg.msg || msg.detail || JSON.stringify(msg);
+                } else {
+                    text = String(msg || "");
+                }
+                el.textContent = text;
+                el.classList.toggle("hidden", !text);
+            }
+
+            async function loadFlagged() {
+                const res = await fetch("/api/clinician/flagged", { headers: authHeaders() });
+                if (res.status === 401 || res.status === 403) {
+                    const body = await res.json().catch(() => ({}));
+                    showPortal(false, null, body.detail || `Access denied (${res.status})`);
+                    return;
+                }
+                const data = await res.json();
+                showPortal(true, data.viewer_role);
+                const list = document.getElementById("flaggedList");
+                list.innerHTML = "";
+                const items = data.flagged || [];
+                if (!items.length) {
+                    list.innerHTML = '<div class="empty-state">No flagged sessions or escalations recorded yet.</div>';
+                    return;
+                }
+                items.forEach((ev) => {
+                    const card = document.createElement("article");
+                    card.className = "timeline-item";
+                    const top = document.createElement("div");
+                    top.className = "timeline-top";
+                    const title = document.createElement("div");
+                    title.className = "timeline-title";
+                    title.textContent = `${ev.user_label} • ${ev.severity.toUpperCase()} (${ev.status})`;
+                    const badge = document.createElement("div");
+                    badge.className = "timeline-score";
+                    badge.textContent = ev.delivery_status;
+                    top.append(title, badge);
+
+                    const meta = document.createElement("div");
+                    meta.className = "timeline-meta";
+                    meta.textContent = `${ev.created_at.slice(0, 19)} | Channel: ${ev.channel} | Consent: ${ev.consent_snapshot ? "Yes" : "No"} ${ev.recipient_masked ? `(${ev.recipient_masked})` : ""}`;
+
+                    const why = document.createElement("div");
+                    why.className = "timeline-why";
+                    why.textContent = `${ev.trigger_reason}${ev.quotes?.length ? ` — Quotes: "${ev.quotes.join('" / "')}"` : ""}`;
+
+                    const row = document.createElement("div");
+                    row.style.cssText = "display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;";
+                    ["reviewing", "resolved", "referred"].forEach((st) => {
+                        const btn = document.createElement("button");
+                        btn.type = "button";
+                        btn.className = "action-btn secondary";
+                        btn.style.fontSize = "11.5px";
+                        btn.textContent = `Mark ${st}`;
+                        btn.onclick = async () => {
+                            await fetch(`/api/clinician/escalations/${ev.id}/review`, {
+                                method: "POST",
+                                headers: authHeaders(),
+                                body: JSON.stringify({ status: st, note: `Updated via clinician portal` }),
+                            });
+                            await loadFlagged();
+                        };
+                        row.appendChild(btn);
+                    });
+
+                    card.append(top, meta, why, row);
+                    list.appendChild(card);
+                });
+            }
+
+            async function loadAuditLogs() {
+                const auditCard = document.getElementById("auditCard");
+                const res = await fetch("/api/admin/audit-logs", { headers: authHeaders() });
+                if (!res.ok) {
+                    auditCard.classList.add("hidden");
+                    return;
+                }
+                auditCard.classList.remove("hidden");
+                const data = await res.json();
+                const list = document.getElementById("auditList");
+                list.innerHTML = "";
+                const logs = data.logs || [];
+                if (!logs.length) {
+                    list.innerHTML = '<div class="empty-state">No audit logs recorded yet.</div>';
+                    return;
+                }
+                logs.forEach((l) => {
+                    const card = document.createElement("article");
+                    card.className = "timeline-item";
+                    card.innerHTML = `
+                        <div class="timeline-top">
+                            <div class="timeline-title">${l.action} (${l.actor_role || "anon"})</div>
+                            <div class="timeline-score">${l.status}</div>
+                        </div>
+                        <div class="timeline-meta">${l.created_at.slice(0, 19)} | Actor: ${l.actor_id || "-"} | IP: ${l.ip_address || "-"}</div>
+                        <div class="timeline-why">${l.detail || ""}</div>
+                    `;
+                    list.appendChild(card);
+                });
+            }
+
+            function showPortal(authed, role, errMsg = "") {
+                document.getElementById("staffAuthCard").classList.toggle("hidden", authed);
+                document.getElementById("portalWorkspace").classList.toggle("hidden", !authed);
+                document.getElementById("signOutStaffBtn").classList.toggle("hidden", !authed);
+                document.getElementById("roleText").textContent = authed ? `Role: ${role}` : "Not Signed In";
+                if (errMsg) showErr(errMsg);
+            }
+
+            async function authStaff(mode) {
+                showErr("");
+                const name = document.getElementById("staffName").value.trim();
+                const password = document.getElementById("staffPass").value;
+                const role = document.getElementById("staffRole").value;
+                const url = mode === "signup" ? "/api/auth/signup" : "/api/auth/login";
+                const payload = mode === "signup" ? { name, password, role } : { name, password };
+                const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+                const body = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showErr(body.detail || "Authentication failed.");
+                    return;
+                }
+                staffToken = body.access_token || body.session_token || "";
+                localStorage.setItem("arogya_staff_token", staffToken);
+                await loadFlagged();
+                await loadAuditLogs();
+            }
+
+            document.getElementById("staffLoginBtn").onclick = () => authStaff("login");
+            document.getElementById("staffSignupBtn").onclick = () => authStaff("signup");
+            document.getElementById("refreshFlaggedBtn").onclick = loadFlagged;
+            document.getElementById("refreshAuditBtn").onclick = loadAuditLogs;
+            document.getElementById("signOutStaffBtn").onclick = () => {
+                staffToken = "";
+                localStorage.removeItem("arogya_staff_token");
+                showPortal(false, null);
+            };
+
+            if (staffToken) {
+                loadFlagged().then(loadAuditLogs);
+            }
+        })();
+    </script>
+</body>
+</html>

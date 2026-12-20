@@ -17,8 +17,16 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_effective_user
+from app.api.rate_limiter import api_rate_limit, limiter
 from app.companion.acoustics import classify_voice_emotion, extract_acoustic_features
 from app.companion.chat_service import _needs_telemetry_extraction, process_text_turn
+from app.companion.multilingual import (
+    TTS_LOCALE_MAP,
+    build_colloquial_language_directive,
+    detect_turn_language,
+    get_colloquial_fallback,
+    get_localized_crisis_reply,
+)
 from app.companion.persona import (
     build_chat_messages,
     build_smart_fallback_reply,
@@ -30,13 +38,21 @@ from app.companion.persona import (
     strip_thinking_and_cliches,
 )
 from app.companion.scoring import CRISIS_REPLY, check_crisis_risk, compute_turn_evaluation
+from app.companion.screening import (
+    evaluate_screening_turn,
+    get_next_natural_screening_hint,
+)
 from app.db.sqlite_store import (
     create_chat_session,
     get_clinical_memory_summary,
     get_guardian_by_token,
+    get_latest_session_screening,
     get_session_messages,
     get_user_by_id,
     get_user_by_token,
+    record_audit_log,
+    save_consented_audio_blob,
+    save_session_screening,
     save_turn_evaluation,
 )
 from app.realtime import publish_user_turn_sync, sync_hub
@@ -59,6 +75,7 @@ class SynthesizePayload(BaseModel):
 
 
 @router.post("/api/tts/synthesize")
+@limiter.limit(api_rate_limit)
 async def synthesize_tts_wav(payload: SynthesizePayload, request: Request):
     """Synthesize complete offline 24 kHz Indian-English WAV audio."""
     user = get_effective_user(request)
@@ -81,6 +98,7 @@ async def synthesize_tts_wav(payload: SynthesizePayload, request: Request):
 
 
 @router.post("/api/tts/stream")
+@limiter.limit(api_rate_limit)
 async def stream_tts_pcm(payload: SynthesizePayload, request: Request):
     """Stream raw 24 kHz mono PCM16 chunks as soon as Svara-TTS + SNAC decode each 4-frame window."""
     user = get_effective_user(request)
@@ -129,6 +147,7 @@ async def stream_tts_pcm(payload: SynthesizePayload, request: Request):
 
 
 @router.post("/api/chat/voice")
+@limiter.limit(api_rate_limit)
 async def process_voice_upload(
     request: Request,
     file: UploadFile = File(...),
@@ -142,11 +161,30 @@ async def process_voice_upload(
     loop = asyncio.get_running_loop()
     audio_f32 = await loop.run_in_executor(None, decode_audio_bytes_to_float32_16k, audio_bytes)
 
+    user_lang_pref = str(user.get("language_pref") or "auto").strip().lower()
+    whisper_lang = user_lang_pref if user_lang_pref in ("en", "te", "ta", "hi", "auto") else "auto"
+
     t_stt = time.perf_counter()
-    transcript, acoustic_features = await asyncio.gather(
-        loop.run_in_executor(None, local_stt.transcribe_float32, audio_f32),
+    stt_res, acoustic_features = await asyncio.gather(
+        loop.run_in_executor(None, local_stt.transcribe_float32_with_lang, audio_f32, whisper_lang),
         loop.run_in_executor(None, extract_acoustic_features, audio_f32),
     )
+    if isinstance(stt_res, tuple):
+        transcript, detected_stt_lang = str(stt_res[0] or ""), str(stt_res[1] or "en")
+    else:
+        transcript, detected_stt_lang = str(stt_res or ""), "en"
+    stored_blob = save_consented_audio_blob(user["id"], session_id, audio_bytes)
+    del audio_bytes, audio_f32
+    if user["id"] != "guest_user":
+        record_audit_log(
+            actor_id=user["id"],
+            actor_role=str(user.get("role") or "user"),
+            action="audio_stored_consented" if stored_blob else "audio_processed_discarded",
+            target_type="voice_upload",
+            target_id=session_id,
+            status="ok",
+            detail="Encrypted audio saved under explicit consent" if stored_blob else "Processed in RAM and discarded",
+        )
     stt_ms = round((time.perf_counter() - t_stt) * 1000, 1)
 
     if not transcript or not transcript.strip():
@@ -168,6 +206,8 @@ async def process_voice_upload(
             voice_semitone_std=acoustic_features.get("pitch_semitone_std"),
             acoustic_features=acoustic_features,
             tone_emotion=tone_emotion,
+            language_override=user_lang_pref,
+            whisper_lang=detected_stt_lang,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -326,12 +366,34 @@ class OfflineVoiceGatewaySession:
         turn_cancel = self.tts_cancel_event
         voice_id = self.user.get("voice_id") or "en_female"
         try:
+            user_id = self.user["id"]
+            fresh_u = get_user_by_id(user_id)
+            if fresh_u:
+                self.user = {**self.user, **fresh_u}
+                voice_id = self.user.get("voice_id") or voice_id
             audio_f32 = pcm16_bytes_to_float32(pcm_bytes)
+            pref_lang = str(self.user.get("language_pref") or "auto").strip().lower()
+            stt_hint = pref_lang if pref_lang in {"en", "te", "ta", "hi", "auto"} else "en"
             t_stt = time.perf_counter()
-            transcript, acoustics = await asyncio.gather(
-                loop.run_in_executor(None, local_stt.transcribe_float32, audio_f32),
-                loop.run_in_executor(None, extract_acoustic_features, audio_f32),
+            (transcript, whisper_lang), acoustics = await asyncio.wait_for(
+                asyncio.gather(
+                    loop.run_in_executor(None, local_stt.transcribe_float32_with_lang, audio_f32, stt_hint),
+                    loop.run_in_executor(None, extract_acoustic_features, audio_f32),
+                ),
+                timeout=14.0,
             )
+            saved_voice = save_consented_audio_blob(self.user["id"], self.session_id, pcm_bytes)
+            del audio_f32, pcm_bytes
+            if self.user["id"] != "guest_user":
+                record_audit_log(
+                    actor_id=self.user["id"],
+                    actor_role=str(self.user.get("role") or "user"),
+                    action="audio_stored_consented" if saved_voice else "audio_processed_discarded",
+                    target_type="live_voice",
+                    target_id=self.session_id,
+                    status="ok",
+                    detail="Encrypted live PCM saved under explicit consent" if saved_voice else "Processed in RAM and discarded",
+                )
             stt_ms = round((time.perf_counter() - t_stt) * 1000, 1)
 
             if not transcript or not transcript.strip():
@@ -348,6 +410,10 @@ class OfflineVoiceGatewaySession:
                 self.vad.reset()
                 await self.send_json({"type": "status", "state": "listening"})
                 return
+            words_n = len(transcript.split())
+            if words_n > 0:
+                voiced_s = max(0.25, float(acoustics.get("duration") or 0.5) * (1.0 - float(acoustics.get("pause_ratio") or 0.0)))
+                acoustics["speech_rate_wpm"] = int(round(words_n / (voiced_s / 60.0)))
             tone = classify_voice_emotion(acoustics, transcript)
 
             await self.send_json(
@@ -373,42 +439,43 @@ class OfflineVoiceGatewaySession:
             )
 
             user_id = self.user["id"]
-            fresh_u = get_user_by_id(user_id)
-            if fresh_u:
-                self.user = {**self.user, **fresh_u}
-                voice_id = self.user.get("voice_id") or voice_id
             companion_name = self.user.get("companion_name", "Arogya")
             display_name = self.user.get("display_name", "Friend")
+            target_lang = detect_turn_language(transcript, user_pref=pref_lang, whisper_lang=whisper_lang)
+            tts_lang = TTS_LOCALE_MAP.get(target_lang, "en-IN")
+            tts_mode = "svara" if target_lang == "en" else "device"
 
             # Zero-LLM crisis safeguard
             is_crisis, trigger = check_crisis_risk(transcript)
             if is_crisis:
-                await self.send_json(
-                    {
-                        "type": "transcript_chunk",
-                        "turn_id": turn_id,
-                        "chunk_index": 0,
-                        "text": CRISIS_REPLY,
-                        "is_crisis": True,
-                    }
+                crisis_reply = get_localized_crisis_reply(target_lang)
+                crisis_quote = transcript[:180] if len(transcript.split()) >= 2 else trigger
+                crisis_ev = {"emotional_heaviness": {"score": 3, "quote": crisis_quote}}
+                prev_screen = get_latest_session_screening(user_id, self.session_id)
+                crisis_screen = evaluate_screening_turn(
+                    user_text=transcript,
+                    acoustic_features=acoustics,
+                    previous_screening=prev_screen,
+                    is_crisis=True,
                 )
-                await self.send_json({"type": "status", "state": "speaking"})
-                await self._stream_clause_tts(CRISIS_REPLY, turn_id, 0, voice_id, "clear", turn_cancel)
-                if not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
-                    await self.send_json({"type": "turn_complete", "turn_id": turn_id, "full_text": CRISIS_REPLY, "is_crisis": True})
-                    await self.send_json({"type": "status", "state": "listening"})
                 save_turn_evaluation(
                     user_id=user_id,
                     session_id=self.session_id,
                     conversation_title="Immediate Support",
                     overall_wellness=20.0,
                     dominant_state="Crisis Support",
-                    evidence={"emotional_heaviness": {"score": 3, "quote": trigger}},
+                    evidence=crisis_ev,
                     summary_snippet="Crisis support helplines shared in voice call.",
                     user_text=transcript,
-                    assistant_text=CRISIS_REPLY,
+                    assistant_text=crisis_reply,
                     voice_semitone_std=acoustics.get("pitch_semitone_std"),
+                    acoustic_features=acoustics,
+                    tone_emotion=tone,
+                    is_meaningful_turn=True,
+                    screening=crisis_screen,
+                    index_memory=False,
                 )
+                save_session_screening(user_id, self.session_id, crisis_screen)
                 asyncio.create_task(
                     publish_user_turn_sync(
                         user_id=user_id,
@@ -416,12 +483,41 @@ class OfflineVoiceGatewaySession:
                         channel="Live Voice",
                         wellness_score=20.0,
                         dominant_state="Crisis Support",
-                        evidence={"emotional_heaviness": {"score": 3, "quote": trigger}},
+                        evidence=crisis_ev,
                         user_text=transcript,
                         is_crisis=True,
                         tone_label=tone.get("tone_label", ""),
+                        screening=crisis_screen,
+                        session_id=self.session_id,
+                        session_title="Immediate Support",
                     )
                 )
+                await self.send_json(
+                    {
+                        "type": "transcript_chunk",
+                        "turn_id": turn_id,
+                        "chunk_index": 0,
+                        "text": crisis_reply,
+                        "is_crisis": True,
+                        "language": target_lang,
+                    }
+                )
+                await self.send_json({"type": "status", "state": "speaking"})
+                if tts_mode == "svara":
+                    await self._stream_clause_tts(crisis_reply, turn_id, 0, voice_id, "clear", turn_cancel)
+                if not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
+                    await self.send_json(
+                        {
+                            "type": "turn_complete",
+                            "turn_id": turn_id,
+                            "full_text": crisis_reply,
+                            "is_crisis": True,
+                            "language": target_lang,
+                            "tts_lang": tts_lang,
+                            "tts_mode": tts_mode,
+                        }
+                    )
+                    await self.send_json({"type": "status", "state": "listening"})
                 return
 
             history = get_session_messages(user_id, self.session_id)
@@ -430,8 +526,16 @@ class OfflineVoiceGatewaySession:
                 current_session_id=self.session_id,
                 query_text=transcript,
             )
+            prev_screen = get_latest_session_screening(user_id, self.session_id)
+            screen_hint = get_next_natural_screening_hint(prev_screen, transcript, len(history))
             vibe = resolve_vibe_directive(transcript, self.user.get("companion_vibe", "auto"))
-            sys_inst = build_voice_stream_system_instruction(companion_name=companion_name, vibe_directive=vibe)
+            lang_dir = build_colloquial_language_directive(target_lang)
+            sys_inst = build_voice_stream_system_instruction(
+                companion_name=companion_name,
+                vibe_directive=vibe,
+                screening_hint=screen_hint,
+                language_directive=lang_dir,
+            )
             chat_messages = build_chat_messages(
                 system_instruction=sys_inst,
                 user_message=transcript,
@@ -453,6 +557,7 @@ class OfflineVoiceGatewaySession:
                         max_tokens=135,
                         temperature=0.68,
                         messages=chat_messages,
+                        target_lang=target_lang,
                     ):
                         if self.is_interrupted or turn_id != self.turn_id:
                             break
@@ -472,7 +577,10 @@ class OfflineVoiceGatewaySession:
             while True:
                 if self.is_interrupted or turn_id != self.turn_id:
                     break
-                tok = await token_queue.get()
+                try:
+                    tok = await asyncio.wait_for(token_queue.get(), timeout=18.0)
+                except asyncio.TimeoutError:
+                    break
                 if tok is None:
                     break
                 buffer += tok
@@ -535,84 +643,81 @@ class OfflineVoiceGatewaySession:
                     }
                 )
 
-            await producer_future
+            try:
+                await asyncio.wait_for(asyncio.shield(producer_future), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
 
-            full_reply = polish_reply_against_history(
-                "".join(full_parts),
-                user_text=transcript,
-                history=history,
-                clinical_context=clinical_ctx,
-                companion_name=companion_name,
-                user_display_name=display_name,
-            )
-            if not self.is_interrupted and turn_id == self.turn_id and needs_reply_retry(
-                full_reply,
-                transcript,
-                history,
-                companion_name=companion_name,
-                user_display_name=display_name,
-            ):
-                retry_messages = list(chat_messages[:-1]) + [
-                    {
-                        "role": "system",
-                        "content": (
-                            "CRITICAL: Do NOT say generic filler like 'You're being real', 'Let's chat', 'Let's talk', "
-                            "'What's up?', or echo the user's words. React directly and naturally in 1-2 spoken sentences."
-                        ),
-                    },
-                    chat_messages[-1],
-                ]
-                raw_retry = await loop.run_in_executor(
-                    None,
-                    local_llm.generate_natural_reply,
-                    retry_messages,
-                    115,
-                    0.82,
-                )
-                cand = polish_reply_against_history(
-                    raw_retry or "",
+            if target_lang == "en":
+                full_reply = polish_reply_against_history(
+                    "".join(full_parts),
                     user_text=transcript,
                     history=history,
                     clinical_context=clinical_ctx,
                     companion_name=companion_name,
                     user_display_name=display_name,
                 )
-                full_reply = (
-                    cand
-                    if (
-                        cand
-                        and not needs_reply_retry(
-                            cand,
-                            transcript,
-                            history,
-                            companion_name=companion_name,
-                            user_display_name=display_name,
-                        )
+                if not self.is_interrupted and turn_id == self.turn_id and needs_reply_retry(
+                    full_reply,
+                    transcript,
+                    history,
+                    companion_name=companion_name,
+                    user_display_name=display_name,
+                ):
+                    retry_messages = list(chat_messages[:-1]) + [
+                        {
+                            "role": "system",
+                            "content": (
+                                "CRITICAL: Do NOT say generic filler like 'You're being real', 'Let's chat', 'Let's talk', "
+                                "'What's up?', or echo the user's words. React directly and thoughtfully in 1-2 spoken sentences."
+                            ),
+                        },
+                        chat_messages[-1],
+                    ]
+                    raw_retry = await loop.run_in_executor(
+                        None,
+                        local_llm.generate_natural_reply,
+                        retry_messages,
+                        115,
+                        0.82,
                     )
+                    cand = polish_reply_against_history(
+                        raw_retry or "",
+                        user_text=transcript,
+                        history=history,
+                        clinical_context=clinical_ctx,
+                        companion_name=companion_name,
+                        user_display_name=display_name,
+                    )
+                    full_reply = (
+                        cand
+                        if (
+                            cand
+                            and not needs_reply_retry(
+                                cand,
+                                transcript,
+                                history,
+                                companion_name=companion_name,
+                                user_display_name=display_name,
+                            )
+                        )
+                        else build_smart_fallback_reply(transcript, history, clinical_ctx)
+                    )
+                    await self.send_json({"type": "transcript_replace", "turn_id": turn_id, "text": full_reply})
+            else:
+                full_reply = strip_thinking_and_cliches("".join(full_parts))
+
+            if not full_reply:
+                full_reply = (
+                    get_colloquial_fallback(target_lang, transcript)
+                    if target_lang != "en"
                     else build_smart_fallback_reply(transcript, history, clinical_ctx)
                 )
                 await self.send_json({"type": "transcript_replace", "turn_id": turn_id, "text": full_reply})
 
-            if not full_reply:
-                full_reply = build_smart_fallback_reply(transcript, history, clinical_ctx)
-                await self.send_json({"type": "transcript_replace", "turn_id": turn_id, "text": full_reply})
+            saved_turn = False
 
-            # Stream smooth single-pass Svara-TTS 24 kHz audio (eliminates pauses at commas/periods; still barge-in cancellable)
-            if full_reply and not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
-                self.last_assistant_spoken = full_reply
-                self.last_assistant_at = time.monotonic()
-                await self.send_json({"type": "status", "state": "speaking"})
-                await self._stream_clause_tts(
-                    full_reply,
-                    turn_id=turn_id,
-                    chunk_index=0,
-                    voice_id=voice_id,
-                    emotion=tone.get("emotion", ""),
-                    cancel_ev=turn_cancel,
-                )
-
-            if not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
-                # Extract durable facts, vocal prosody fusion & clinical evidence after audio finishes (0ms TTS delay)
+            async def _finalize_voice_turn_analysis(run_llm_telemetry: bool = True) -> Dict[str, Any]:
                 norm_ev: Dict[str, Any] = {}
                 raw_dom_state = tone["emotion"].capitalize()
                 conv_title: Optional[str] = None
@@ -620,7 +725,7 @@ class OfflineVoiceGatewaySession:
                 profile_updates: Optional[Dict[str, Any]] = None
                 strengths_list: List[str] = []
                 resolved_stressor: Optional[str] = None
-                if _needs_telemetry_extraction(transcript, tone_emotion=tone):
+                if run_llm_telemetry and _needs_telemetry_extraction(transcript, tone_emotion=tone):
                     vocal_hint = ""
                     if acoustics.get("is_valid_speech"):
                         vocal_hint = (
@@ -673,50 +778,97 @@ class OfflineVoiceGatewaySession:
                 wellness = eval_res["overall_wellness"]
                 dom_state = eval_res["effective_state"]
 
-                save_turn_evaluation(
-                    user_id=user_id,
-                    session_id=self.session_id,
-                    conversation_title=conv_title,
-                    overall_wellness=wellness,
-                    dominant_state=dom_state,
-                    evidence=clean_ev,
-                    summary_snippet=sum_snip,
-                    profile_updates=profile_updates,
-                    user_text=transcript,
-                    assistant_text=full_reply,
-                    voice_semitone_std=acoustics.get("pitch_semitone_std"),
-                    strengths=strengths_list,
-                    acoustic_features=acoustics,
-                    tone_emotion=tone,
-                    vocal_adjustment=eval_res["vocal_adjustment"],
-                    is_meaningful_turn=eval_res["is_meaningful_turn"],
-                    resolved_stressor=resolved_stressor,
-                )
-                asyncio.create_task(
-                    publish_user_turn_sync(
+                def _persist_voice_sync():
+                    save_turn_evaluation(
                         user_id=user_id,
-                        display_name=display_name,
-                        channel="Live Voice",
-                        wellness_score=wellness,
+                        session_id=self.session_id,
+                        conversation_title=conv_title,
+                        overall_wellness=wellness,
                         dominant_state=dom_state,
                         evidence=clean_ev,
+                        summary_snippet=sum_snip,
+                        profile_updates=profile_updates,
                         user_text=transcript,
-                        is_crisis=False,
-                        tone_label=tone.get("tone_label", ""),
+                        assistant_text=full_reply,
+                        voice_semitone_std=acoustics.get("pitch_semitone_std"),
+                        strengths=strengths_list,
+                        acoustic_features=acoustics,
+                        tone_emotion=tone,
+                        vocal_adjustment=eval_res["vocal_adjustment"],
+                        is_meaningful_turn=eval_res["is_meaningful_turn"],
+                        resolved_stressor=resolved_stressor,
                     )
+                    scr = evaluate_screening_turn(
+                        user_text=transcript,
+                        acoustic_features=acoustics,
+                        previous_screening=prev_screen,
+                        is_crisis=False,
+                    )
+                    save_session_screening(user_id, self.session_id, scr)
+                    return scr
+
+                screening_res = await loop.run_in_executor(None, _persist_voice_sync)
+                eff_alert_wellness = min(wellness, 52.0) if screening_res["risk_level"] == "high" else wellness
+                await publish_user_turn_sync(
+                    user_id=user_id,
+                    display_name=display_name,
+                    channel="Live Voice",
+                    wellness_score=eff_alert_wellness,
+                    dominant_state=dom_state,
+                    evidence=clean_ev,
+                    user_text=transcript,
+                    is_crisis=False,
+                    tone_label=tone.get("tone_label", ""),
+                    screening=screening_res,
+                    session_id=self.session_id,
+                    session_title=conv_title,
                 )
-                await self.send_json(
-                    {
-                        "type": "turn_complete",
-                        "turn_id": turn_id,
-                        "full_text": full_reply,
-                        "overall_wellness": wellness,
-                        "dominant_state": dom_state,
-                        "evidence": clean_ev,
-                        "vocal_adjustment": eval_res["vocal_adjustment"],
-                    }
-                )
-                await self.send_json({"type": "status", "state": "listening"})
+                return {
+                    "wellness": wellness,
+                    "dom_state": dom_state,
+                    "clean_ev": clean_ev,
+                    "vocal_adjustment": eval_res["vocal_adjustment"],
+                }
+
+            try:
+                # Stream smooth single-pass Svara-TTS 24 kHz audio for English; regional te/ta/hi uses fast device TTS
+                if full_reply and not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
+                    self.last_assistant_spoken = full_reply
+                    self.last_assistant_at = time.monotonic()
+                    await self.send_json({"type": "status", "state": "speaking"})
+                    if tts_mode == "svara":
+                        await self._stream_clause_tts(
+                            full_reply,
+                            turn_id=turn_id,
+                            chunk_index=0,
+                            voice_id=voice_id,
+                            emotion=tone.get("emotion", ""),
+                            cancel_ev=turn_cancel,
+                        )
+
+                if not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
+                    persisted = await _finalize_voice_turn_analysis(run_llm_telemetry=True)
+                    saved_turn = True
+                    await self.send_json(
+                        {
+                            "type": "turn_complete",
+                            "turn_id": turn_id,
+                            "full_text": full_reply,
+                            "overall_wellness": persisted["wellness"],
+                            "dominant_state": persisted["dom_state"],
+                            "evidence": persisted["clean_ev"],
+                            "vocal_adjustment": persisted["vocal_adjustment"],
+                            "language": target_lang,
+                            "tts_lang": tts_lang,
+                            "tts_mode": tts_mode,
+                        }
+                    )
+                    await self.send_json({"type": "status", "state": "listening"})
+            finally:
+                # Never silently drop analysis & Guardian report updates if the user barges in or closes Live Voice mid-audio
+                if not saved_turn and transcript and full_reply:
+                    saved_turn = True
+                    asyncio.create_task(_finalize_voice_turn_analysis(run_llm_telemetry=False))
         except asyncio.CancelledError:
             turn_cancel.set()
             if turn_id == self.turn_id:
@@ -732,14 +884,22 @@ class OfflineVoiceGatewaySession:
                 await self.send_json({"type": "error", "message": "Voice turn recovered — ready to listen."})
                 await self.send_json({"type": "status", "state": "listening"})
 
-    async def process_text_in_voice(self, text: str, turn_id: int) -> None:
+    async def process_text_in_voice(self, text: str, turn_id: int, language_override: Optional[str] = None) -> None:
         """Handle inline typed input inside the Live Voice Modal cleanly on one synchronized audio stream."""
         turn_cancel = self.tts_cancel_event
         voice_id = self.user.get("voice_id") or "en_female"
         try:
             await self.send_json({"type": "status", "state": "processing"})
-            res = await process_text_turn(user=self.user, session_id=self.session_id, user_text=text)
+            res = await process_text_turn(
+                user=self.user,
+                session_id=self.session_id,
+                user_text=text,
+                language_override=language_override,
+            )
             reply = res.get("reply_text") or ""
+            res_lang = res.get("language") or "en"
+            res_tts_lang = res.get("tts_lang") or "en-IN"
+            res_tts_mode = res.get("tts_mode") or "svara"
             if turn_cancel.is_set() or self.is_interrupted or turn_id != self.turn_id:
                 return
             await self.send_json(
@@ -749,19 +909,21 @@ class OfflineVoiceGatewaySession:
                     "chunk_index": 0,
                     "text": reply,
                     "is_crisis": bool(res.get("is_crisis")),
+                    "language": res_lang,
                 }
             )
             self.last_assistant_spoken = reply
             self.last_assistant_at = time.monotonic()
             await self.send_json({"type": "status", "state": "speaking"})
-            await self._stream_clause_tts(
-                reply,
-                turn_id=turn_id,
-                chunk_index=0,
-                voice_id=voice_id,
-                emotion=str(res.get("dominant_state") or "").lower(),
-                cancel_ev=turn_cancel,
-            )
+            if res_tts_mode == "svara":
+                await self._stream_clause_tts(
+                    reply,
+                    turn_id=turn_id,
+                    chunk_index=0,
+                    voice_id=voice_id,
+                    emotion=str(res.get("dominant_state") or "").lower(),
+                    cancel_ev=turn_cancel,
+                )
             if not turn_cancel.is_set() and not self.is_interrupted and turn_id == self.turn_id:
                 await self.send_json(
                     {
@@ -769,6 +931,9 @@ class OfflineVoiceGatewaySession:
                         "turn_id": turn_id,
                         "full_text": reply,
                         "is_crisis": bool(res.get("is_crisis")),
+                        "language": res_lang,
+                        "tts_lang": res_tts_lang,
+                        "tts_mode": res_tts_mode,
                     }
                 )
                 await self.send_json({"type": "status", "state": "listening"})
@@ -848,6 +1013,8 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         session.user = {**session.user, "companion_name": str(payload["companion_name"])[:36]}
                     if payload.get("companion_vibe") in {"auto", "peer_buddy", "warm_family"}:
                         session.user = {**session.user, "companion_vibe": payload["companion_vibe"]}
+                    if payload.get("language_pref") in {"auto", "en", "te", "ta", "hi"}:
+                        session.user = {**session.user, "language_pref": payload["language_pref"]}
                     sid = payload.get("session_id")
                     if sid and sid not in {"null", "undefined", ""}:
                         session.session_id = sid
@@ -875,7 +1042,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         session.interrupt_armed = False
                         session.tts_cancel_event = threading.Event()
                         session.active_task = asyncio.create_task(
-                            session.process_text_in_voice(inline_txt, session.turn_id)
+                            session.process_text_in_voice(inline_txt, session.turn_id, payload.get("language"))
                         )
                 elif mtype == "interrupt":
                     session.client_playing = False

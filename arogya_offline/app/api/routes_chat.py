@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user, get_effective_user
+from app.api.rate_limiter import api_rate_limit, limiter
 from app.companion.chat_service import process_text_turn
 from app.db.sqlite_store import (
     get_analytics_summary,
@@ -26,6 +27,7 @@ router = APIRouter(prefix="/api", tags=["chat"])
 class TextChatPayload(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=64)
     text: str = Field(..., min_length=1, max_length=4000)
+    language: Optional[str] = Field(default=None, max_length=12)
 
 
 class GroundingCompletePayload(BaseModel):
@@ -48,10 +50,16 @@ class CheckinPayload(BaseModel):
 
 
 @router.post("/chat/text")
+@limiter.limit(api_rate_limit)
 async def post_text_chat(payload: TextChatPayload, request: Request):
     user = get_effective_user(request)
     try:
-        return await process_text_turn(user=user, session_id=payload.session_id, user_text=payload.text)
+        return await process_text_turn(
+            user=user,
+            session_id=payload.session_id,
+            user_text=payload.text,
+            language_override=payload.language,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
@@ -89,6 +97,7 @@ async def complete_grounding_exercise(payload: GroundingCompletePayload, request
 
 
 @router.post("/checkin")
+@limiter.limit(api_rate_limit)
 async def submit_quick_checkin(payload: CheckinPayload, request: Request):
     """Save a brief 2-question mood check-in strictly inside this user's private profile."""
     user = get_effective_user(request)
@@ -108,6 +117,7 @@ async def submit_quick_checkin(payload: CheckinPayload, request: Request):
             evidence={"stress_tension": {"score": 2 if payload.stress_score >= 4 else 0, "quote": res.get("note") or ""}} if (payload.stress_score >= 4 and res.get("note")) else {},
             user_text=res.get("note") or f"Self check-in mood={payload.mood_score}/5, stress={payload.stress_score}/5",
             extra_summary=f"Mood Check-In: Mood {payload.mood_score}/5, Stress {payload.stress_score}/5",
+            confirmed_checkin=True,
         )
         return res
     except ValueError as err:

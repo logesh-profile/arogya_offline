@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
     <title>Arogya • Offline AI Mental Health &amp; Voice Companion</title>
+    <meta name="description" content="Arogya offline multilingual voice companion supporting English, Telugu, Tamil, and Hindi.">
     <link rel="stylesheet" href="/static/fonts/fonts.css">
     <link rel="stylesheet" href="/static/css/style.css?v=5.4.0">
     <link rel="manifest" href="/manifest.json">
@@ -12,14 +13,14 @@
 </head>
 <body>
     <!-- Offline Static Crisis Safety Helpline Banner -->
-    <div id="crisisModal" class="crisis-modal-overlay hidden">
+    <div id="crisisModal" class="crisis-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="crisisTitleHeading">
         <div class="crisis-card">
             <div class="crisis-header">
                 <div>
-                    <h3>Confidential Support Resources (Offline Directory)</h3>
-                    <p style="font-size:12.5px; color:var(--text-secondary); margin-top:4px;">Free, confidential support numbers available 24/7 across India:</p>
+                    <h3 id="crisisTitleHeading" data-i18n="crisis_title">You don't have to carry this alone</h3>
+                    <p data-i18n="crisis_body" style="font-size:12.5px; color:var(--text-secondary); margin-top:4px;">Free, confidential support numbers available 24/7 across India: Tele-MANAS 14416 or 112.</p>
                 </div>
-                <button id="closeCrisisBtn" class="crisis-close-btn" title="Dismiss" type="button">✕</button>
+                <button id="closeCrisisBtn" class="crisis-close-btn" title="Dismiss" aria-label="Close helpline modal" type="button">✕</button>
             </div>
             <div style="display:flex; flex-direction:column; gap:10px;">
                 <a href="tel:14416" style="padding:12px 14px; border-radius:12px; border:1px solid var(--border-base); color:var(--text-primary); text-decoration:none; display:flex; justify-content:space-between;">
@@ -30,6 +31,7 @@
                     <strong>KIRAN Mental Health Support</strong>
                     <span class="tabular-num">1800-599-0019</span>
                 </a>
+                <button id="speakCrisisBtn" type="button" class="btn-confirm-voice" style="width:100%; margin-top:4px;" data-i18n="crisis_speak_btn">🔊 Read Helplines Aloud</button>
             </div>
         </div>
     </div>
@@ -193,8 +195,15 @@
                     </div>
                 </div>
 
-                <div class="header-menu-container">
-                    <button id="headerMoreMenuBtn" class="btn-header-menu" type="button">☰ Menu</button>
+                <div class="header-menu-container" style="display:flex; align-items:center; gap:8px;">
+                    <select id="langSelectHeader" class="mic-select header-lang-select" aria-label="Language" title="Language">
+                        <option value="auto">Auto</option>
+                        <option value="en">EN</option>
+                        <option value="te">తెలుగు</option>
+                        <option value="ta">தமிழ்</option>
+                        <option value="hi">हिन्दी</option>
+                    </select>
+                    <button id="headerMoreMenuBtn" class="btn-header-menu" type="button" aria-label="Open menu" data-i18n="menu_btn">☰ Menu</button>
                     <div id="headerDropdownMenu" class="header-dropdown-menu hidden">
                         <button id="menuCheckinBtn" class="header-menu-item" type="button">
                             <div><span class="header-menu-item-title">Quick Mood Check-In</span><span class="header-menu-item-desc">2-question daily check-in</span></div>
@@ -211,15 +220,27 @@
                         <a href="/monitor" class="header-menu-item">
                             <div><span class="header-menu-item-title">Server Activity Monitor</span><span class="header-menu-item-desc">Live mobile &amp; guardian sync status</span></div>
                         </a>
+                        <a href="/clinician" class="header-menu-item">
+                            <div><span class="header-menu-item-title">Counsellor &amp; Admin Portal</span><span class="header-menu-item-desc">Role-locked clinical review &amp; audit trail</span></div>
+                        </a>
+                        <button id="menuConsentBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title">Trusted Contact &amp; Privacy</span><span class="header-menu-item-desc">Escalation consent &amp; audio auto-delete</span></div>
+                        </button>
                         <button id="menuCrisisBtn" class="header-menu-item" type="button">
                             <div><span class="header-menu-item-title">Emergency Helplines</span><span class="header-menu-item-desc">24/7 confidential support numbers</span></div>
                         </button>
                         <div class="header-menu-divider"></div>
                         <button id="menuVoiceSelectorBtn" class="header-menu-item" type="button">
-                            <div><span class="header-menu-item-title">Change Voice</span><span class="header-menu-item-desc" id="menuCurrentVoiceLabel">Voice: Indian English (Female)</span></div>
+                            <div><span class="header-menu-item-title" data-i18n="menu_voice">Change Voice</span><span class="header-menu-item-desc" id="menuCurrentVoiceLabel">Voice: Indian English (Female)</span></div>
                         </button>
                         <button id="menuCompanionNameBtn" class="header-menu-item" type="button">
-                            <div><span class="header-menu-item-title">Customize AI Name</span><span class="header-menu-item-desc" id="menuCompanionNameLabel">Companion: Arogya</span></div>
+                            <div><span class="header-menu-item-title" data-i18n="menu_name">Customize AI Name</span><span class="header-menu-item-desc" id="menuCompanionNameLabel">Companion: Arogya</span></div>
+                        </button>
+                        <button id="menuLanguageBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title" data-i18n="menu_language">Language</span><span class="header-menu-item-desc" id="menuLanguageLabel" data-i18n="menu_language_desc">Auto, English, తెలుగు, தமிழ், हिन्दी</span></div>
+                        </button>
+                        <button id="menuOnboardingBtn" class="header-menu-item" type="button">
+                            <div><span class="header-menu-item-title" data-i18n="menu_tutorial">Replay Onboarding Guide</span><span class="header-menu-item-desc" data-i18n="menu_tutorial_desc">Quick 4-step walkthrough</span></div>
                         </button>
                         <button id="menuThemeBtn" class="header-menu-item" type="button">
                             <div><span class="header-menu-item-title">Appearance</span><span class="header-menu-item-desc">Switch Light / Dark Theme</span></div>
@@ -255,15 +276,15 @@
                         <span>Arogya • Safe, Private &amp; 100% Offline</span>
                     </div>
                     <h2 class="welcome-greeting-title" id="welcomeUserGreeting">Welcome to Arogya</h2>
-                    <p class="welcome-greeting-desc">
-                        Hey! Hang out, chat freely, vent, or hop on a quick call — running 100% offline right on your machine with zero cloud tracking.
+                    <p class="welcome-greeting-desc" data-i18n="welcome_desc">
+                        Talk or type naturally — just like texting a close friend. Supports English, తెలుగు, தமிழ், and हिन्दी.
                     </p>
                     <div class="welcome-action-suggestions">
-                        <button type="button" class="btn-quick-starter" onclick="handleQuickStarter('Nothing much going on today — start a fun random chat with me.')">☕ Nothing much — start a random chat</button>
-                        <button type="button" class="btn-quick-starter" onclick="handleQuickStarter('Something annoying happened today, let me tell you about it.')">🗣️ Let me vent about my day</button>
-                        <button type="button" class="btn-quick-starter" onclick="handleQuickStarter('Hey, let\'s debate good food, movies, or music right now.')">🎬 Talk food, movies, or music</button>
+                        <button type="button" class="btn-quick-starter" id="starterBtn1" data-i18n="quick_starter_1" onclick="handleQuickStarter(this.textContent)">Hey, just wanted to hang out and talk</button>
+                        <button type="button" class="btn-quick-starter" id="starterBtn2" data-i18n="quick_starter_2" onclick="handleQuickStarter(this.textContent)">I had a heavy day and need to vent</button>
+                        <button type="button" class="btn-quick-starter" id="starterBtn3" data-i18n="quick_starter_3" onclick="handleQuickStarter(this.textContent)">Can we do a quick calm breathing reset?</button>
                     </div>
-                    <span class="welcome-prompt-tip">Private conversations stored safely on your device</span>
+                    <span class="welcome-prompt-tip" data-i18n="starter_prompt_tip">Private conversations stored safely on your device</span>
                 </div>
             </div>
 
@@ -278,13 +299,13 @@
                     <span class="mic-tip-text">Private &amp; stored on this device</span>
                 </div>
                 <div class="dock-container">
-                    <button id="micBtn" class="btn-mic" title="Voice input" type="button">🎙</button>
+                    <button id="micBtn" class="btn-mic" title="Voice input" aria-label="Voice input" type="button">🎙</button>
                     <div class="text-input-wrap">
-                        <input type="text" id="textInput" placeholder="Speak or type your thoughts in English..." autocomplete="off">
-                        <button id="sendBtn" class="btn-send" title="Send" type="button">→</button>
+                        <input type="text" id="textInput" data-i18n-placeholder="type_placeholder" placeholder="Message Arogya..." aria-label="Message input" autocomplete="off">
+                        <button id="sendBtn" class="btn-send" title="Send" aria-label="Send message" type="button">→</button>
                     </div>
-                    <button id="speakerToggleBtn" class="btn-icon" title="Toggle voice playback" type="button">🔊</button>
-                    <button id="startVoiceModeBtn" class="btn-start-voice-circle" title="Open Live Voice Modal" type="button">
+                    <button id="speakerToggleBtn" class="btn-icon" title="Toggle voice playback" aria-label="Toggle voice playback" type="button">🔊</button>
+                    <button id="startVoiceModeBtn" class="btn-start-voice-circle" title="Open Live Voice Modal" aria-label="Start live voice conversation" type="button">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                             <rect x="3" y="10" width="2.5" height="4" rx="1.25"/>
                             <rect x="7.5" y="6" width="2.5" height="12" rx="1.25"/>
@@ -417,6 +438,86 @@
         </div>
     </div>
 
+    <!-- Trusted Contact & Explicit Privacy Consent Modal (R3 + R4) -->
+    <div id="consentModal" class="voice-selector-modal hidden">
+        <div class="voice-selector-card" style="max-width:460px;">
+            <div class="voice-selector-header">
+                <div><h3>Trusted Contact &amp; Audio Privacy</h3><p style="font-size:12px; color:var(--text-secondary);">Audio is processed in RAM and deleted by default unless you opt in below.</p></div>
+                <button id="closeConsentModalBtn" class="voice-selector-close-btn" type="button">✕</button>
+            </div>
+            <label style="display:flex; align-items:center; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; margin-bottom:10px; cursor:pointer;">
+                <input type="checkbox" id="consentStoreAudioChk">
+                <span style="font-size:12.5px;">Allow encrypted storage of voice clips (OFF by default)</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; margin-bottom:12px; cursor:pointer;">
+                <input type="checkbox" id="consentEscalationChk">
+                <span style="font-size:12.5px;">Notify my trusted contact via email if high-risk distress triggers</span>
+            </label>
+            <input type="text" id="trustedContactNameInput" placeholder="Trusted contact name (e.g. Mom)" maxlength="64" style="width:100%; padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary); margin-bottom:8px;">
+            <input type="email" id="trustedContactEmailInput" placeholder="Trusted contact email (e.g. mom@gmail.com)" maxlength="120" style="width:100%; padding:10px 14px; border-radius:10px; background:var(--bg-root); border:1px solid var(--border-base); color:var(--text-primary); margin-bottom:10px;">
+            <p id="consentStatusMsg" style="font-size:12px; color:var(--text-secondary); margin-bottom:10px;" class="hidden"></p>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button type="button" id="saveConsentBtn" class="btn-confirm-voice">Save Privacy Consent</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- R5 Multilingual Language Switch Modal -->
+    <div id="languageModal" class="voice-selector-modal hidden" role="dialog" aria-modal="true" aria-labelledby="languageModalTitle">
+        <div class="voice-selector-card" style="max-width:440px;">
+            <div class="voice-selector-header">
+                <div>
+                    <h3 id="languageModalTitle" data-i18n="lang_modal_title">Language Preference</h3>
+                    <p data-i18n="lang_modal_desc" style="font-size:12px; color:var(--text-secondary);">Choose Auto-Switch or lock a language.</p>
+                </div>
+                <button id="closeLanguageModalBtn" class="voice-selector-close-btn" aria-label="Close language modal" type="button">✕</button>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
+                <label class="voice-radio-option" style="display:flex; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="arogyaLangPref" value="auto"> <span data-i18n="lang_auto">Auto-Switch (English + తెలుగు + தமிழ் + हिन्दी)</span>
+                </label>
+                <label class="voice-radio-option" style="display:flex; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="arogyaLangPref" value="en"> <span data-i18n="lang_en">English (Indian English Neural Voice)</span>
+                </label>
+                <label class="voice-radio-option" style="display:flex; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="arogyaLangPref" value="te"> <span data-i18n="lang_te">తెలుగు (Telugu)</span>
+                </label>
+                <label class="voice-radio-option" style="display:flex; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="arogyaLangPref" value="ta"> <span data-i18n="lang_ta">தமிழ் (Tamil)</span>
+                </label>
+                <label class="voice-radio-option" style="display:flex; gap:10px; padding:10px; border:1px solid var(--border-base); border-radius:10px; cursor:pointer;">
+                    <input type="radio" name="arogyaLangPref" value="hi"> <span data-i18n="lang_hi">हिन्दी (Hindi)</span>
+                </label>
+            </div>
+            <div style="display:flex; justify-content:flex-end;">
+                <button type="button" id="confirmLanguageBtn" class="btn-confirm-voice" data-i18n="checkin_save">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- R5 Replayable 4-Step First-Run Onboarding Modal -->
+    <div id="onboardingModal" class="voice-selector-modal hidden" role="dialog" aria-modal="true" aria-labelledby="onboardTitle">
+        <div class="voice-selector-card" style="max-width:460px;">
+            <div class="voice-selector-header">
+                <div>
+                    <h3 id="onboardTitle" data-i18n="onboard_title">Welcome to Arogya</h3>
+                    <span id="onboardStepCounter" style="font-size:12px; color:var(--text-secondary);">1 / 4</span>
+                </div>
+                <button id="onboardSkipBtn" type="button" class="btn-link-switch" style="font-size:12px; background:transparent; border:none; color:var(--text-secondary); cursor:pointer;" data-i18n="onboard_skip">Skip</button>
+            </div>
+            <div id="onboardBodyBox" style="padding:12px 0;">
+                <h4 id="onboardStepHeading" style="font-size:16px; margin-bottom:8px;"></h4>
+                <p id="onboardStepBody" style="font-size:13.5px; color:var(--text-secondary); line-height:1.6;"></p>
+            </div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:8px;">
+                <button id="onboardBackBtn" type="button" class="btn-quick-starter" data-i18n="onboard_back">Back</button>
+                <div style="display:flex; gap:6px;" id="onboardDots"></div>
+                <button id="onboardNextBtn" type="button" class="btn-confirm-voice" data-i18n="onboard_next">Next</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/i18n.js?v=1.0.0"></script>
     <script src="/static/js/app.js?v=5.4.0"></script>
 </body>
 </html>

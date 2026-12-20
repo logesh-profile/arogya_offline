@@ -10,6 +10,7 @@ class GuardianApiClient {
   String? token;
   Map<String, dynamic>? currentGuardian;
   List<Map<String, dynamic>> linkedUsers = [];
+  bool profilesHiddenForPrivacy = false;
 
   static String normalizeServerUrl(String raw) {
     var trimmed = raw.trim();
@@ -83,6 +84,7 @@ class GuardianApiClient {
         .get(Uri.parse('$serverUrl/api/guardian/profiles'), headers: _headers(false))
         .timeout(const Duration(seconds: 8));
     final body = _decode(res);
+    profilesHiddenForPrivacy = body['hidden_for_privacy'] == true;
     return (body['profiles'] as List? ?? const []).cast<Map<String, dynamic>>();
   }
 
@@ -105,6 +107,22 @@ class GuardianApiClient {
     }
   }
 
+  Future<void> _applyAuthResponse(Map<String, dynamic> body) async {
+    await _saveToken(body['session_token'] as String?);
+    if (body['guardian'] is Map) {
+      currentGuardian = Map<String, dynamic>.from(body['guardian'] as Map);
+    }
+    if (body['linked_users'] is List) {
+      linkedUsers = (body['linked_users'] as List)
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } else {
+      linkedUsers = [];
+    }
+    await restoreSession();
+  }
+
   Future<Map<String, dynamic>> login({
     required String name,
     String? password,
@@ -122,14 +140,14 @@ class GuardianApiClient {
         )
         .timeout(const Duration(seconds: 12));
     final body = _decode(res);
-    await _saveToken(body['session_token'] as String?);
-    currentGuardian = Map<String, dynamic>.from(body['guardian'] as Map);
-    await restoreSession();
+    await _applyAuthResponse(body);
     return body;
   }
 
   Future<Map<String, dynamic>> signup({
     required String name,
+    String? phone,
+    String? email,
     String? password,
   }) async {
     final res = await http
@@ -137,15 +155,38 @@ class GuardianApiClient {
           Uri.parse('$serverUrl/api/guardian/signup'),
           headers: _headers(),
           body: jsonEncode({
-            'name': name,
+            'name': name.trim(),
+            if (phone != null && phone.trim().isNotEmpty) 'phone': phone.trim(),
+            if (email != null && email.trim().isNotEmpty) 'email': email.trim(),
             'password': (password != null && password.isNotEmpty) ? password : null,
           }),
         )
         .timeout(const Duration(seconds: 12));
     final body = _decode(res);
-    await _saveToken(body['session_token'] as String?);
-    currentGuardian = Map<String, dynamic>.from(body['guardian'] as Map);
-    linkedUsers = [];
+    await _applyAuthResponse(body);
+    return body;
+  }
+
+  Future<Map<String, dynamic>> updateProfile({
+    String? displayName,
+    String? phone,
+    String? email,
+  }) async {
+    final res = await http
+        .put(
+          Uri.parse('$serverUrl/api/guardian/profile'),
+          headers: _headers(),
+          body: jsonEncode({
+            if (displayName != null) 'display_name': displayName.trim(),
+            if (phone != null) 'phone': phone.trim(),
+            if (email != null) 'email': email.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    final body = _decode(res);
+    if (body['guardian'] is Map) {
+      currentGuardian = Map<String, dynamic>.from(body['guardian'] as Map);
+    }
     return body;
   }
 
@@ -197,6 +238,23 @@ class GuardianApiClient {
         .post(Uri.parse('$serverUrl/api/guardian/alerts/$alertId/ack'), headers: _headers(false))
         .timeout(const Duration(seconds: 8));
     _decode(res);
+  }
+
+  Future<void> registerPushToken(String fcmToken) async {
+    if (token == null || token!.isEmpty || fcmToken.trim().isEmpty) return;
+    try {
+      await http
+          .post(
+            Uri.parse('$serverUrl/api/guardian/push-token'),
+            headers: _headers(),
+            body: jsonEncode({
+              'token': fcmToken.trim(),
+              'platform': 'android',
+              'provider': 'fcm',
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {}
   }
 
   Map<String, dynamic> _decode(http.Response res) {

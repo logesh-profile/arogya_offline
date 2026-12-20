@@ -16,6 +16,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.fernet import Fernet, InvalidToken
+import jwt
 
 from app.config import settings
 
@@ -96,6 +97,50 @@ def sanitize_display_text(value: str, max_len: int = 120) -> str:
     return html.escape(stripped[:max_len], quote=True)
 
 
+def create_jwt_token(subject_id: str, role: str = "user", ttl_seconds: int = 30 * 24 * 3600) -> tuple[str, int]:
+    """Issue a signed HS256 JWT carrying user/staff role claims cleanly offline."""
+    now = int(time.time())
+    exp = now + ttl_seconds
+    payload = {
+        "sub": subject_id,
+        "role": role,
+        "iat": now,
+        "exp": exp,
+        "jti": secrets.token_hex(8),
+    }
+    tok = jwt.encode(payload, settings.session_secret, algorithm="HS256")
+    return tok, exp
+
+
+def verify_jwt_token(token: str) -> Optional[Dict[str, Any]]:
+    """Decode and validate HS256 JWT claims safely without trusting tampered payloads."""
+    if not token or token.count(".") != 2:
+        return None
+    try:
+        decoded = jwt.decode(token.strip(), settings.session_secret, algorithms=["HS256"])
+        if not isinstance(decoded, dict) or not decoded.get("sub"):
+            return None
+        return decoded
+    except jwt.PyJWTError:
+        return None
+
+
+def mask_email(email: str) -> str:
+    clean = (email or "").strip()
+    if "@" not in clean:
+        return ""
+    local, dom = clean.split("@", 1)
+    prefix = local[:2] if len(local) >= 2 else local[:1]
+    return f"{prefix}***@{dom}"
+
+
+def mask_phone(phone: str) -> str:
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) < 4:
+        return ""
+    return f"***{digits[-4:]}"
+
+
 def _derive_fernet_key(passphrase: str, salt: bytes) -> bytes:
     """Derive a 32-byte URL-safe Fernet key from passphrase + salt using Argon2id."""
     raw_key = hash_secret_raw(
@@ -148,3 +193,94 @@ def decrypt_profile_backup(raw_bytes: bytes, passphrase: str) -> Dict[str, Any]:
         return data
     except InvalidToken as exc:
         raise PermissionError("Incorrect backup passphrase or tampered file.") from exc
+
+
+def _derive_app_fernet_key(salt: bytes) -> bytes:
+    """Derive a Fernet key from the active server secret for opt-in encrypted audio storage."""
+    return _derive_fernet_key(settings.session_secret, salt)
+
+
+def encrypt_audio_bytes(raw_pcm: bytes) -> bytes:
+    """Encrypt optional voice bytes at rest (used ONLY when explicit audio storage consent is enabled)."""
+    salt = secrets.token_bytes(16)
+    token = Fernet(_derive_app_fernet_key(salt)).encrypt(raw_pcm)
+    return base64.b64encode(salt) + b"." + token
+
+
+def verify_google_id_token_str(credential: str) -> Dict[str, Any]:
+    """Verify a Google Identity Services / Android GoogleSignIn ID token cleanly."""
+    token = (credential or "").strip()
+    if not token:
+        raise ValueError("Missing Google credential token.")
+    try:
+        from google.auth.transport import requests as google_requests
+        from google.oauth2 import id_token as google_id_token
+    except ImportError as exc:
+        raise RuntimeError("google-auth library is not installed on the server.") from exc
+
+    aud = (settings.google_client_id or "").strip() or None
+    try:
+        info = google_id_token.verify_oauth2_token(token, google_requests.Request(), aud)
+    except Exception as exc:
+        raise PermissionError(f"Invalid or expired Google Sign-In token: {exc}") from exc
+
+    sub = str(info.get("sub") or "").strip()
+    email = str(info.get("email") or "").strip().lower()
+    if not sub or not email:
+        raise PermissionError("Google token did not return a verified email address.")
+    if info.get("email_verified") is False:
+        raise PermissionError("Google email address must be verified.")
+    return {
+        "sub": sub,
+        "email": email,
+        "name": str(info.get("name") or email.split("@")[0]).strip()[:36],
+    }
+
+
+def create_pending_google_token(
+    *,
+    sub: str,
+    email: str,
+    name: str,
+    kind: str = "user",
+    ttl_seconds: int = 900,
+) -> str:
+    """Issue a short-lived HMAC-signed Google profile token for confirming signup after unknown-account prompt."""
+    payload = {
+        "sub": str(sub or "").strip(),
+        "email": str(email or "").strip().lower(),
+        "name": str(name or "").strip()[:36],
+        "kind": str(kind or "user"),
+        "exp": int(time.time()) + max(60, ttl_seconds),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii")
+    sig = hmac.new(settings.session_secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"gpend_{b64}.{sig}"
+
+
+def verify_pending_google_token(token: str, expected_kind: str = "user") -> Optional[Dict[str, str]]:
+    """Verify a pending Google signup token cleanly."""
+    clean = (token or "").strip()
+    if not clean.startswith("gpend_") or "." not in clean:
+        return None
+    try:
+        body, sig = clean[len("gpend_") :].split(".", 1)
+        expected = hmac.new(
+            settings.session_secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(body.encode("ascii")).decode("utf-8"))
+        if int(data.get("exp") or 0) < int(time.time()):
+            return None
+        if str(data.get("kind") or "") != expected_kind:
+            return None
+        sub = str(data.get("sub") or "").strip()
+        email = str(data.get("email") or "").strip().lower()
+        name = str(data.get("name") or email.split("@")[0]).strip()[:36]
+        if not sub or not email:
+            return None
+        return {"sub": sub, "email": email, "name": name}
+    except Exception:
+        return None

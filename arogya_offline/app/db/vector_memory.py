@@ -119,42 +119,52 @@ class OfflineMiniLMEmbedder:
         clean = (text or "").strip()
         if not clean or not self.warmup():
             return None
-        with self._lock:
-            enc = self._tokenizer.encode(clean)
-            if not enc.ids:
-                return None
-            ids = np.array([enc.ids], dtype=np.int64)
-            mask = np.array([enc.attention_mask], dtype=np.int64)
-            type_ids = np.array([enc.type_ids], dtype=np.int64)
+        enc = self._tokenizer.encode(clean)
+        if not enc.ids:
+            return None
+        ids = np.array([enc.ids], dtype=np.int64)
+        mask = np.array([enc.attention_mask], dtype=np.int64)
+        type_ids = np.array([enc.type_ids], dtype=np.int64)
 
-            hidden = self._session.run(
-                None,
-                {"input_ids": ids, "attention_mask": mask, "token_type_ids": type_ids},
-            )[0]
-            mask_f = mask.astype(np.float32)[..., None]
-            pooled = (hidden * mask_f).sum(axis=1) / np.clip(mask_f.sum(axis=1), 1e-9, None)
-            vec = pooled[0].astype(np.float32)
-            norm = float(np.linalg.norm(vec))
-            if norm > 0:
-                vec /= norm
-            return vec
+        hidden = self._session.run(
+            None,
+            {"input_ids": ids, "attention_mask": mask, "token_type_ids": type_ids},
+        )[0]
+        mask_f = mask.astype(np.float32)[..., None]
+        pooled = (hidden * mask_f).sum(axis=1) / np.clip(mask_f.sum(axis=1), 1e-9, None)
+        vec = pooled[0].astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec /= norm
+        return vec
 
 
 local_embedder = OfflineMiniLMEmbedder()
+_VAULT_SCHEMA_LOCK = threading.Lock()
+_VAULT_SCHEMA_READY: set[str] = set()
 
 
-def _open_user_vault(user_id: str) -> sqlite3.Connection:
-    import sqlite_vec
-
+def _open_user_vault(user_id: str, *, load_vec: bool = True) -> sqlite3.Connection:
     vault_path = get_user_vault_path(user_id)
-    conn = sqlite3.connect(str(vault_path), check_same_thread=False, timeout=10.0)
+    existed = vault_path.is_file()
+    path_key = str(vault_path)
+    schema_ready = existed and path_key in _VAULT_SCHEMA_READY
+    conn = sqlite3.connect(path_key, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
-    conn.enable_load_extension(False)
+    if load_vec or not schema_ready:
+        import sqlite_vec
+
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+
+    if schema_ready:
+        return conn
+
+    conn.execute("PRAGMA journal_mode=WAL;")
 
     # Full per-user personal data schema inside this user's own physical vault DB
     conn.execute("""
@@ -250,6 +260,25 @@ def _open_user_vault(user_id: str) -> sqlite3.Connection:
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_checkin_created ON checkin_logs(created_at DESC)")
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS screening_assessments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            risk_level TEXT NOT NULL DEFAULT 'low',
+            risk_probability REAL NOT NULL DEFAULT 0.0,
+            phq9_score INTEGER NOT NULL DEFAULT 0,
+            phq9_severity TEXT NOT NULL DEFAULT 'Minimal',
+            gad7_score INTEGER NOT NULL DEFAULT 0,
+            gad7_severity TEXT NOT NULL DEFAULT 'Minimal',
+            phq9_items_json TEXT NOT NULL DEFAULT '{}',
+            gad7_items_json TEXT NOT NULL DEFAULT '{}',
+            reasons_json TEXT NOT NULL DEFAULT '[]',
+            speech_rate_sps REAL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_screening_sess ON screening_assessments(session_id, id DESC)")
+
     cur_ver = conn.execute("PRAGMA user_version").fetchone()[0]
     if cur_ver < VAULT_SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {VAULT_SCHEMA_VERSION}")
@@ -270,12 +299,14 @@ def _open_user_vault(user_id: str) -> sqlite3.Connection:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_sess ON memory_entries(session_id)")
+    with _VAULT_SCHEMA_LOCK:
+        _VAULT_SCHEMA_READY.add(path_key)
     return conn
 
 
-def open_user_vault_connection(user_id: str) -> sqlite3.Connection:
+def open_user_vault_connection(user_id: str, *, load_vec: bool = True) -> sqlite3.Connection:
     """Public helper returning an initialized per-user SQLite + sqlite-vec vault connection."""
-    return _open_user_vault(user_id)
+    return _open_user_vault(user_id, load_vec=load_vec)
 
 
 def index_user_memory(

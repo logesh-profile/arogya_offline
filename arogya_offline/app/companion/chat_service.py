@@ -6,6 +6,13 @@ import asyncio
 import time
 from typing import Any, Dict, Optional
 
+from app.companion.multilingual import (
+    TTS_LOCALE_MAP,
+    build_colloquial_language_directive,
+    detect_turn_language,
+    get_colloquial_fallback,
+    get_localized_crisis_reply,
+)
 from app.companion.persona import (
     build_chat_messages,
     build_natural_chat_system_instruction,
@@ -21,12 +28,18 @@ from app.companion.scoring import (
     check_crisis_risk,
     compute_turn_evaluation,
 )
+from app.companion.screening import (
+    evaluate_screening_turn,
+    get_next_natural_screening_hint,
+)
 from app.db.sqlite_store import (
     create_chat_session,
     get_clinical_memory_summary,
+    get_latest_session_screening,
     get_session_messages,
     get_user_by_id,
     save_chat_message,
+    save_session_screening,
     save_turn_evaluation,
 )
 from app.llm.local_engine import local_llm
@@ -74,6 +87,8 @@ async def process_text_turn(
     voice_semitone_std: Optional[float] = None,
     acoustic_features: Optional[Dict[str, Any]] = None,
     tone_emotion: Optional[Dict[str, Any]] = None,
+    language_override: Optional[str] = None,
+    whisper_lang: str = "",
 ) -> Dict[str, Any]:
     """Process one conversational text turn offline: pure ChatGPT-like friend reply + selective grounded extraction."""
     t0 = time.perf_counter()
@@ -83,52 +98,90 @@ async def process_text_turn(
         user = {**user, **fresh_user}
     display_name = user.get("display_name", "Friend")
     companion_name = user.get("companion_name", "Arogya")
+    pref_lang = (language_override or user.get("language_pref") or "auto").strip().lower()
+    target_lang = detect_turn_language(user_text, user_pref=pref_lang, whisper_lang=whisper_lang)
+    tts_lang = TTS_LOCALE_MAP.get(target_lang, "en-IN")
+    tts_mode = "svara" if target_lang == "en" else "device"
 
     # 1. Zero-LLM deterministic crisis safeguard
     is_crisis, crisis_trigger = check_crisis_risk(user_text)
     if is_crisis:
+        crisis_reply = get_localized_crisis_reply(target_lang)
+        prev_screen = get_latest_session_screening(user_id, session_id)
+        crisis_screen = evaluate_screening_turn(
+            user_text=user_text,
+            acoustic_features=acoustic_features,
+            previous_screening=prev_screen,
+            is_crisis=True,
+        )
+        crisis_quote = user_text.strip()[:180] if len(user_text.strip().split()) >= 2 else crisis_trigger
+        crisis_ev = {"emotional_heaviness": {"score": 3, "quote": crisis_quote}}
         save_turn_evaluation(
             user_id=user_id,
             session_id=session_id,
             conversation_title="Immediate Support",
             overall_wellness=20.0,
             dominant_state="Crisis Support",
-            evidence={"emotional_heaviness": {"score": 3, "quote": crisis_trigger}},
+            evidence=crisis_ev,
             summary_snippet="Crisis support helplines shared immediately.",
             user_text=user_text,
-            assistant_text=CRISIS_REPLY,
+            assistant_text=crisis_reply,
             voice_semitone_std=voice_semitone_std,
+            acoustic_features=acoustic_features,
+            tone_emotion=tone_emotion,
+            is_meaningful_turn=True,
+            screening=crisis_screen,
+            index_memory=False,
         )
+        save_session_screening(user_id, session_id, crisis_screen)
         await publish_user_turn_sync(
             user_id=user_id,
             display_name=display_name,
             channel="Voice Upload" if voice_semitone_std is not None else "Text Chat",
             wellness_score=20.0,
             dominant_state="Crisis Support",
-            evidence={"emotional_heaviness": {"score": 3, "quote": crisis_trigger}},
+            evidence=crisis_ev,
             user_text=user_text,
             is_crisis=True,
+            tone_label=(tone_emotion or {}).get("tone_label", ""),
+            screening=crisis_screen,
+            session_id=session_id,
+            session_title="Immediate Support",
         )
         return {
-            "reply_text": CRISIS_REPLY,
+            "reply_text": crisis_reply,
             "is_crisis": True,
             "overall_wellness": 20.0,
             "dominant_state": "Crisis Support",
             "conversation_title": "Immediate Support",
-            "evidence": {"emotional_heaviness": {"score": 3, "quote": crisis_trigger}},
+            "evidence": crisis_ev,
             "backend": "safety_triage",
+            "language": target_lang,
+            "tts_lang": tts_lang,
+            "tts_mode": tts_mode,
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
 
-    # 2. Load bounded session history + cumulative cross-session facts/memory (semantic vector recall included)
-    history = get_session_messages(user_id, session_id)
-    clinical_context = get_clinical_memory_summary(user_id, current_session_id=session_id, query_text=user_text)
+    # 2. Load bounded session history + cumulative cross-session facts/memory (offloaded from event loop)
+    loop = asyncio.get_running_loop()
+
+    def _load_turn_ctx():
+        h = get_session_messages(user_id, session_id)
+        c = get_clinical_memory_summary(user_id, current_session_id=session_id, query_text=user_text)
+        ps = get_latest_session_screening(user_id, session_id)
+        return h, c, ps
+
+    history, clinical_context, prev_screen = await loop.run_in_executor(None, _load_turn_ctx)
+    screen_hint = get_next_natural_screening_hint(prev_screen, user_text, len(history))
 
     vibe_directive = resolve_vibe_directive(user_text, user.get("companion_vibe", "auto"))
+    lang_directive = build_colloquial_language_directive(target_lang)
     chat_sys = build_natural_chat_system_instruction(
         companion_name=companion_name,
         vibe_directive=vibe_directive,
         voice_mode=False,
+        screening_hint=screen_hint,
+        language_directive=lang_directive,
     )
     chat_messages = build_chat_messages(
         system_instruction=chat_sys,
@@ -141,69 +194,93 @@ async def process_text_turn(
     )
 
     # 3. Pure human friend reply first (no JSON clinical bias), with automatic anti-loop retry
-    loop = asyncio.get_running_loop()
-    raw_reply = await loop.run_in_executor(
-        None,
-        local_llm.generate_natural_reply,
-        chat_messages,
-        135,
-        0.72,
-    )
-
-    backend = "qwen3_4b_local" if raw_reply else "offline_fallback"
-    reply_text = polish_reply_against_history(
-        raw_reply or "",
-        user_text=user_text,
-        history=history,
-        clinical_context=clinical_context,
-        companion_name=companion_name,
-        user_display_name=display_name,
-    )
-    if raw_reply and needs_reply_retry(
-        reply_text,
-        user_text,
-        history,
-        companion_name=companion_name,
-        user_display_name=display_name,
-    ):
-        retry_messages = list(chat_messages[:-1]) + [
-            {
-                "role": "system",
-                "content": (
-                    "CRITICAL: Do NOT output generic phrases like 'You're being real', 'Let's chat', 'Let's talk', "
-                    "'What's up?', or echo the user's words. React directly and thoughtfully to what the user just wrote."
-                ),
-            },
-            chat_messages[-1],
-        ]
-        raw_retry = await loop.run_in_executor(
+    if target_lang == "en":
+        raw_reply = await loop.run_in_executor(
             None,
             local_llm.generate_natural_reply,
-            retry_messages,
+            chat_messages,
             135,
-            0.84,
+            0.72,
         )
-        candidate = polish_reply_against_history(
-            raw_retry or "",
+    else:
+        raw_reply = await loop.run_in_executor(
+            None,
+            local_llm.generate_natural_reply,
+            chat_messages,
+            135,
+            0.72,
+            target_lang,
+        )
+
+    backend = "qwen3_4b_local" if raw_reply else "offline_fallback"
+    if target_lang == "en":
+        reply_text = polish_reply_against_history(
+            raw_reply or "",
             user_text=user_text,
             history=history,
             clinical_context=clinical_context,
             companion_name=companion_name,
             user_display_name=display_name,
         )
-        if candidate and not needs_reply_retry(
-            candidate,
+        if raw_reply and needs_reply_retry(
+            reply_text,
             user_text,
             history,
             companion_name=companion_name,
             user_display_name=display_name,
         ):
-            reply_text = candidate
-        else:
-            reply_text = build_smart_fallback_reply(user_text, history, clinical_context)
+            retry_messages = list(chat_messages[:-1]) + [
+                {
+                    "role": "system",
+                    "content": (
+                        "CRITICAL: Do NOT output generic phrases like 'You're being real', 'Let's chat', 'Let's talk', "
+                        "'What's up?', or echo the user's words. React directly and thoughtfully to what the user just wrote."
+                    ),
+                },
+                chat_messages[-1],
+            ]
+            if target_lang == "en":
+                raw_retry = await loop.run_in_executor(
+                    None,
+                    local_llm.generate_natural_reply,
+                    retry_messages,
+                    135,
+                    0.84,
+                )
+            else:
+                raw_retry = await loop.run_in_executor(
+                    None,
+                    local_llm.generate_natural_reply,
+                    retry_messages,
+                    135,
+                    0.84,
+                    target_lang,
+                )
+            candidate = polish_reply_against_history(
+                raw_retry or "",
+                user_text=user_text,
+                history=history,
+                clinical_context=clinical_context,
+                companion_name=companion_name,
+                user_display_name=display_name,
+            )
+            if candidate and not needs_reply_retry(
+                candidate,
+                user_text,
+                history,
+                companion_name=companion_name,
+                user_display_name=display_name,
+            ):
+                reply_text = candidate
+            else:
+                reply_text = build_smart_fallback_reply(user_text, history, clinical_context)
 
-    if not reply_text:
-        reply_text = build_smart_fallback_reply(user_text, history, clinical_context) or _fallback_indian_english_reply(user_text)
+        if not reply_text:
+            reply_text = build_smart_fallback_reply(user_text, history, clinical_context) or _fallback_indian_english_reply(user_text)
+    else:
+        reply_text = strip_thinking_and_cliches(raw_reply or "")
+        if not reply_text:
+            reply_text = get_colloquial_fallback(target_lang, user_text)
 
     # 4. Selective compact extraction for emotional scoring + durable personal facts (including vocal tone cue when present)
     raw_meta: Dict[str, Any] = {}
@@ -269,36 +346,51 @@ async def process_text_turn(
         "personal_facts": raw_facts,
     }
 
-    # 6. Persist messages, facts, vocal biomarkers, semantic vector memories & evaluation atomically
-    save_turn_evaluation(
-        user_id=user_id,
-        session_id=session_id,
-        conversation_title=conv_title,
-        overall_wellness=wellness,
-        dominant_state=dominant_state,
-        evidence=clean_evidence,
-        summary_snippet=summary_snippet,
-        profile_updates=profile_updates,
-        user_text=user_text,
-        assistant_text=reply_text,
-        voice_semitone_std=voice_semitone_std,
-        strengths=raw_strengths,
-        acoustic_features=acoustic_features,
-        tone_emotion=tone_emotion,
-        vocal_adjustment=vocal_adjustment,
-        is_meaningful_turn=is_meaningful_turn,
-        resolved_stressor=resolved_stressor,
-    )
+    # 6. Persist messages, facts, vocal biomarkers, semantic vector memories & evaluation off the event loop
+    def _persist_turn_and_screen():
+        save_turn_evaluation(
+            user_id=user_id,
+            session_id=session_id,
+            conversation_title=conv_title,
+            overall_wellness=wellness,
+            dominant_state=dominant_state,
+            evidence=clean_evidence,
+            summary_snippet=summary_snippet,
+            profile_updates=profile_updates,
+            user_text=user_text,
+            assistant_text=reply_text,
+            voice_semitone_std=voice_semitone_std,
+            strengths=raw_strengths,
+            acoustic_features=acoustic_features,
+            tone_emotion=tone_emotion,
+            vocal_adjustment=vocal_adjustment,
+            is_meaningful_turn=is_meaningful_turn,
+            resolved_stressor=resolved_stressor,
+        )
+        scr = evaluate_screening_turn(
+            user_text=user_text,
+            acoustic_features=acoustic_features,
+            previous_screening=prev_screen,
+            is_crisis=False,
+        )
+        save_session_screening(user_id, session_id, scr)
+        return scr
+
+    screening_res = await loop.run_in_executor(None, _persist_turn_and_screen)
+    eff_alert_wellness = min(wellness, 52.0) if screening_res["risk_level"] == "high" else wellness
     await publish_user_turn_sync(
         user_id=user_id,
         display_name=display_name,
         channel="Voice Upload" if voice_semitone_std is not None else "Text Chat",
-        wellness_score=wellness,
+        wellness_score=eff_alert_wellness,
         dominant_state=dominant_state,
         evidence=clean_evidence,
         user_text=user_text,
         is_crisis=False,
         tone_label=(tone_emotion or {}).get("tone_label", ""),
+        screening=screening_res,
+        session_id=session_id,
+        session_title=conv_title,
     )
 
     return {
@@ -311,5 +403,8 @@ async def process_text_turn(
         "vocal_adjustment": vocal_adjustment,
         "strengths": raw_strengths,
         "backend": backend,
+        "language": target_lang,
+        "tts_lang": tts_lang,
+        "tts_mode": tts_mode,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
     }

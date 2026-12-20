@@ -110,6 +110,8 @@ def build_natural_chat_system_instruction(
     companion_name: str = "Arogya",
     vibe_directive: str = "",
     voice_mode: bool = False,
+    screening_hint: str = "",
+    language_directive: str = "",
 ) -> str:
     """Pure human-like friend/close-one prompt with zero clinical vocabulary or stress assumptions."""
     name = (companion_name or "Arogya").strip()
@@ -119,10 +121,23 @@ def build_natural_chat_system_instruction(
         if voice_mode
         else "Write 1-3 free-flowing, natural sentences like a close friend texting or hanging out (18-48 words)."
     )
+    probe_block = f"\n{screening_hint.strip()}\n" if screening_hint and screening_hint.strip() else ""
+    lang_block = f"\n{language_directive.strip()}\n" if language_directive and language_directive.strip() else ""
+    examples_block = (
+        """
+REAL EXAMPLES OF YOUR VOICE:
+- User: "nothing much, bored today" -> "Same vibe honestly—one of those lazy days where nothing feels urgent. Are you in a movie mood, craving good food, or just scrolling endlessly?"
+- User: "im just literally vanished" -> "Hey, hold on—saying you feel like you've completely faded out hits deep. Did something happen today that wiped you out, or has it just been building up all week?"
+- User: "u start a conversation" -> "Alright, quick random debate—late-night roadside chai or proper South Indian filter coffee after a long day? I'm honestly team filter coffee every single time."
+- User: "im maya , not man" -> "My bad, Maya—got it for good, won't call you man again. Anyway, what's going on on your side today?"
+"""
+        if not lang_block
+        else ""
+    )
     return f"""/no_think
 You are {name} — NOT an AI assistant, counselor, or wellness bot, just the user's real close friend or family-like person hanging out and talking freely.
 {vibe}
-
+{lang_block}{probe_block}
 HOW WE ACTUALLY TALK (STRICT):
 1. {length_rule}
 2. NEVER ASSUME STRESS OR SADNESS: Do NOT assume the user is stressed, overwhelmed, sad, or needs comforting unless they actually say so! Most chats are casual hangouts, jokes, random updates, boredom, food, movies, college, work, or tech—match their energy freely without turning it into a therapy check-in.
@@ -130,13 +145,7 @@ HOW WE ACTUALLY TALK (STRICT):
 4. WHEN SOMETHING IS ACTUALLY HEAVY: Only if they genuinely express pain, emptiness, or burnout (e.g., "im just literally vanished"), drop any jokes and react warmly and honestly like a real friend who cares.
 5. LISTEN & NEVER BLUFF: If they correct you ("I'm Maya, not man") or ask something direct, own up straight away. NEVER invent fake movies/plots ("astronaut and alien") or claim we can watch/meet physically. Use SAVED BACKGROUND MEMORY naturally when it fits.
 6. GENDER-SAFE OPENING: Never start consecutive messages the same way, and NEVER call someone "Man," or "Bro," unless they welcome it.
-
-REAL EXAMPLES OF YOUR VOICE:
-- User: "nothing much, bored today" -> "Same vibe honestly—one of those lazy days where nothing feels urgent. Are you in a movie mood, craving good food, or just scrolling endlessly?"
-- User: "im just literally vanished" -> "Hey, hold on—saying you feel like you've completely faded out hits deep. Did something happen today that wiped you out, or has it just been building up all week?"
-- User: "u start a conversation" -> "Alright, quick random debate—late-night roadside chai or proper South Indian filter coffee after a long day? I'm honestly team filter coffee every single time."
-- User: "im maya , not man" -> "My bad, Maya—got it for good, won't call you man again. Anyway, what's going on on your side today?"
-"""
+{examples_block}"""
 
 
 def build_telemetry_extraction_instruction() -> str:
@@ -145,7 +154,7 @@ def build_telemetry_extraction_instruction() -> str:
 Extract compact JSON metadata from the user's message and assistant's reply:
 - "title": 2-4 word topic title.
 - "state": 1-2 word user mood (Calm, Happy, Tired, Stressed, Anxious, Frustrated, Playful).
-- "ev": Whenever USER mentions stress, worry, tiredness, bad sleep, sadness, loneliness, or overwhelm, MUST include the matching key among [stress_tension, worry_apprehension, fatigue_exhaustion, emotional_heaviness, loneliness_isolation, sleep_restlessness, rumination_overwhelm] as [1-3, "exact verbatim quote copied word-for-word from USER"]. Omit 0-score keys!
+- "ev": Whenever USER genuinely expresses stress, worry, tiredness, bad sleep, sadness, loneliness, or overwhelm, MUST include the matching key among [stress_tension, worry_apprehension, fatigue_exhaustion, emotional_heaviness, loneliness_isolation, sleep_restlessness, rumination_overwhelm] as [1-3, "exact verbatim quote copied word-for-word from USER"]. NEVER put greetings, small talk, or questions like "hi bud", "what's ur name?", or "what about u?" in "ev"! Omit 0-score keys!
 - "facts": list of any durable personal facts about THE USER ONLY (name, gender/address preferences like "name is Maya; do not call man/bro", job, college, city, hobbies, likes, friends, pets, upcoming events) revealed by USER, or []. NEVER record names or nicknames the user gives the assistant/companion here.
 - "ctx": brief summary of new context or null.
 - "stressor": specific recurring stressor if mentioned, else null.
@@ -160,9 +169,20 @@ Example if casual: {"title":"Casual Chat","state":"Calm","ev":{},"facts":["likes
 Output valid single-line JSON ONLY."""
 
 
-def build_voice_stream_system_instruction(companion_name: str = "Arogya", vibe_directive: str = "") -> str:
-    """Plain-text streaming voice instruction for natural full-sentence Indian-English phone calls."""
-    return build_natural_chat_system_instruction(companion_name=companion_name, vibe_directive=vibe_directive, voice_mode=True)
+def build_voice_stream_system_instruction(
+    companion_name: str = "Arogya",
+    vibe_directive: str = "",
+    screening_hint: str = "",
+    language_directive: str = "",
+) -> str:
+    """Plain-text streaming voice instruction for natural full-sentence Indian-English / colloquial regional phone calls."""
+    return build_natural_chat_system_instruction(
+        companion_name=companion_name,
+        vibe_directive=vibe_directive,
+        voice_mode=True,
+        screening_hint=screening_hint,
+        language_directive=language_directive,
+    )
 
 
 def _is_canned_filler(text: str) -> bool:
@@ -232,21 +252,50 @@ def build_chat_messages(
 
     messages: List[Dict[str, str]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
 
-    # Keep only non-canned, non-duplicate recent turns so poisoned boilerplate never triggers copycat loops
+    # Keep only non-canned, non-duplicate recent turns so poisoned boilerplate never triggers copycat loops.
+    # Also isolate conflicting non-ASCII regional scripts when user switches languages mid-session so Qwen3 never copies Telugu/Tamil into English mode.
+    sys_low = (system_instruction or "").lower()
+    active_script_mode = "en"
+    if "language mode (tamil" in sys_low:
+        active_script_mode = "ta"
+    elif "language mode (telugu" in sys_low:
+        active_script_mode = "te"
+    elif "language mode (hindi" in sys_low:
+        active_script_mode = "hi"
+
+    indic_any_re = re.compile(r"[\u0900-\u0D7F]")
+    script_re_by_mode = {
+        "hi": re.compile(r"[\u0900-\u097F]"),
+        "ta": re.compile(r"[\u0B80-\u0BFF]"),
+        "te": re.compile(r"[\u0C00-\u0C7F]"),
+    }
+
     seen_assistant: set[str] = set()
     recent = history[-10:]
     filtered_hist: List[Dict[str, str]] = []
+    skipped_other_script = False
     for m in recent:
         role = "user" if m.get("role") == "user" else "assistant"
         txt = (m.get("text") or "").strip()
         if not txt:
             continue
+        if indic_any_re.search(txt):
+            if active_script_mode == "en":
+                skipped_other_script = True
+                continue
+            target_re = script_re_by_mode.get(active_script_mode)
+            if target_re and not target_re.search(txt):
+                skipped_other_script = True
+                continue
         if role == "assistant":
             low = txt.lower()
             if _is_canned_filler(txt) or low in seen_assistant:
                 continue
             seen_assistant.add(low)
         filtered_hist.append({"role": role, "content": txt[:260]})
+
+    if skipped_other_script and active_script_mode == "en":
+        messages[0]["content"] += "\n\nLANGUAGE OVERRIDE: Respond ONLY in natural Indian English script (ASCII English letters). Never output Hindi, Tamil, or Telugu characters."
 
     # Ensure strictly alternating / well-formed recent tail up to 8 messages
     for item in filtered_hist[-8:]:

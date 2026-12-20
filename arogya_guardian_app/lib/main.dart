@@ -3,6 +3,7 @@ import 'screens/guardian_dashboard_screen.dart';
 import 'screens/guardian_login_screen.dart';
 import 'screens/pair_user_screen.dart';
 import 'services/guardian_api.dart';
+import 'services/guardian_background_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -30,6 +31,7 @@ class _ArogyaGuardianAppState extends State<ArogyaGuardianApp> {
   Future<void> _bootstrap() async {
     await _api.init();
     final ok = await _api.restoreSession();
+    await GuardianBackgroundService.init(_api);
     if (!mounted) return;
     setState(() {
       _authenticated = ok;

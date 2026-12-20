@@ -152,27 +152,113 @@ class LocalWhisperSTT:
                 print(f"[!] Offline STT load error: {exc}")
                 return False
 
-    def transcribe_float32(self, audio_f32: np.ndarray) -> str:
-        """Transcribe 16 kHz mono float32 audio array synchronously on CPU."""
+    def _try_groq_whisper(self, audio_f32: np.ndarray, language_hint: str) -> Optional[tuple[str, str]]:
+        """Optional fast Groq whisper-large-v3-turbo transcription for Telugu/Tamil/Hindi/Auto when online."""
+        api_key = (settings.groq_api_key or "").strip()
+        if not api_key:
+            return None
+        try:
+            import wave
+            import httpx
+
+            buf = io.BytesIO()
+            pcm16 = (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm16.tobytes())
+            data_fields: Dict[str, str] = {
+                "model": "whisper-large-v3-turbo",
+                "response_format": "verbose_json",
+            }
+            if language_hint in {"en", "te", "ta", "hi"}:
+                data_fields["language"] = language_hint
+            res = httpx.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "ArogyaCompanion/1.0",
+                },
+                data=data_fields,
+                files={"file": ("speech.wav", buf.getvalue(), "audio/wav")},
+                timeout=4.0,
+            )
+            if res.status_code != 200:
+                return None
+            payload = res.json()
+            txt = str(payload.get("text") or "").strip()
+            lang_raw = str(payload.get("language") or language_hint or "en").strip().lower()
+            lang_map = {"english": "en", "tamil": "ta", "telugu": "te", "hindi": "hi"}
+            norm_lang = lang_map.get(lang_raw, lang_raw[:2] if lang_raw else "en")
+            if norm_lang not in {"en", "te", "ta", "hi"}:
+                norm_lang = language_hint if language_hint in {"en", "te", "ta", "hi"} else "en"
+            clean_low = txt.lower().strip(" .,!?-")
+            if not clean_low or clean_low in _HALLUCINATIONS:
+                return "", norm_lang
+            return txt, norm_lang
+        except Exception:
+            return None
+
+    def transcribe_float32_with_lang(
+        self,
+        audio_f32: np.ndarray,
+        language_hint: str = "en",
+    ) -> tuple[str, str]:
+        """Transcribe 16 kHz mono float32 audio array cleanly, returning (text, detected_lang)."""
         if audio_f32.size < 3200:  # < 200 ms
-            return ""
+            return "", "en"
+        # Cap utterance tail at 12s to prevent CPU memory/decode spikes
+        if audio_f32.size > 16000 * 12:
+            audio_f32 = audio_f32[-16000 * 12 :]
         rms = float(np.sqrt(np.mean(audio_f32 * audio_f32)))
         if rms < 0.0018:
-            return ""
-        if not self.warmup():
-            return ""
+            return "", "en"
 
-        with self._lock:
+        hint = (language_hint or "en").strip().lower()
+        whisper_lang = hint if hint in {"en", "te", "ta", "hi"} else None
+        detected_lang = whisper_lang or "en"
+
+        # Keep Indian English 100% offline on local whisper-small; optionally use Groq Whisper ONLY for regional/auto
+        if (whisper_lang in {"ta", "te", "hi"} or hint == "auto") and settings.groq_api_key:
+            cloud_res = self._try_groq_whisper(audio_f32, whisper_lang or "auto")
+            if cloud_res is not None:
+                return cloud_res
+
+        if not self.warmup():
+            return "", detected_lang
+
+        prompt = _INDIAN_ENGLISH_PROMPT if whisper_lang == "en" else None
+        text = ""
+
+        acquired = self._lock.acquire(timeout=10.0)
+        if not acquired:
+            return "", detected_lang
+        try:
+            transcribe_kwargs: Dict[str, Any] = {
+                "language": whisper_lang,
+                "beam_size": 1,
+                "vad_filter": True,
+                "vad_parameters": {
+                    "threshold": 0.22,
+                    "min_speech_duration_ms": 120,
+                    "min_silence_duration_ms": 220,
+                },
+                "without_timestamps": True,
+                "max_new_tokens": 96,
+                "no_speech_threshold": 0.58,
+                "compression_ratio_threshold": 2.2,
+                "log_prob_threshold": -1.0,
+                "condition_on_previous_text": False,
+                "initial_prompt": prompt,
+            }
             try:
-                segments, _ = self._model.transcribe(
-                    audio_f32,
-                    language="en",
-                    beam_size=1,
-                    vad_filter=False,
-                    condition_on_previous_text=False,
-                    initial_prompt=_INDIAN_ENGLISH_PROMPT,
-                )
+                segments, info = self._model.transcribe(audio_f32, **transcribe_kwargs)
                 text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+                if getattr(info, "language", None):
+                    info_lang = str(info.language).lower()
+                    if info_lang in {"en", "te", "ta", "hi"}:
+                        detected_lang = info_lang
             except RuntimeError as exc:
                 if "out of memory" in str(exc).lower() and (settings.whisper_device or "auto") != "cpu":
                     from faster_whisper import WhisperModel
@@ -184,22 +270,29 @@ class LocalWhisperSTT:
                         cpu_threads=max(2, min(8, os.cpu_count() or 4)),
                         local_files_only=self.is_bundled_locally(),
                     )
-                    segments, _ = self._model.transcribe(
-                        audio_f32,
-                        language="en",
-                        beam_size=1,
-                        vad_filter=False,
-                        condition_on_previous_text=False,
-                        initial_prompt=_INDIAN_ENGLISH_PROMPT,
-                    )
+                    segments, info = self._model.transcribe(audio_f32, **transcribe_kwargs)
                     text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+                    if getattr(info, "language", None):
+                        info_lang = str(info.language).lower()
+                        if info_lang in {"en", "te", "ta", "hi"}:
+                            detected_lang = info_lang
                 else:
                     raise
+        except Exception as exc:
+            print(f"[!] Local STT transcription warning: {exc}")
+            return "", detected_lang
+        finally:
+            self._lock.release()
 
         clean_low = text.lower().strip(" .,!?-")
         words = clean_low.split()
         if not clean_low or clean_low in _HALLUCINATIONS or (words and all(w == "you" for w in words)):
-            return ""
+            return "", detected_lang
+        return text, detected_lang
+
+    def transcribe_float32(self, audio_f32: np.ndarray) -> str:
+        """Transcribe 16 kHz mono float32 audio array synchronously on CPU."""
+        text, _ = self.transcribe_float32_with_lang(audio_f32, language_hint="en")
         return text
 
     def transcribe_pcm16(self, pcm_bytes: bytes) -> str:

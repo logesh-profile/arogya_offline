@@ -126,7 +126,7 @@ def test_portable_encrypted_backup_export_and_cross_pc_restore(tmp_path: Path, m
     init_db()
 
     with TestClient(app) as client1:
-        signup = client1.post("/api/auth/signup", json={"name": "Logesh", "password": "logesh_pin"}).json()
+        signup = client1.post("/api/auth/signup", json={"name": "Aarav", "password": "aarav_pin"}).json()
         orig_uid = signup["user"]["id"]
         tok = signup["session_token"]
 

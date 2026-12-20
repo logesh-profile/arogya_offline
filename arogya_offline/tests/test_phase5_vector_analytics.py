@@ -433,7 +433,7 @@ def test_signup_chat_logout_login_session_restore_and_delete_account(tmp_path: P
     _isolate_db_and_skip_heavy_models(tmp_path, monkeypatch, "lifecycle.db")
 
     with TestClient(app) as client:
-        s1 = client.post("/api/auth/signup", json={"name": "Logesh", "password": "secret_pin"}).json()
+        s1 = client.post("/api/auth/signup", json={"name": "Aarav", "password": "secret_pin"}).json()
         tok1 = s1["session_token"]
         uid1 = s1["user"]["id"]
         hdr1 = {"Authorization": f"Bearer {tok1}"}
@@ -443,7 +443,7 @@ def test_signup_chat_logout_login_session_restore_and_delete_account(tmp_path: P
         client.post("/api/auth/logout", headers=hdr1)
 
         # Log back in with same name + password -> must restore exact user & saved chats (never mint duplicate)
-        log_res = client.post("/api/auth/login", json={"name": "Logesh", "password": "secret_pin"})
+        log_res = client.post("/api/auth/login", json={"name": "Aarav", "password": "secret_pin"})
         assert log_res.status_code == 200
         tok_back = log_res.json()["session_token"]
         assert log_res.json()["user"]["id"] == uid1

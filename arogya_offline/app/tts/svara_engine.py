@@ -385,9 +385,10 @@ class LocalSvaraTTSEngine:
                 mapper.feed_token_id(int(tok))
 
                 total_frames = len(mapper.codes) // 7
-                if total_frames - emitted_frames >= CHUNK_FRAMES + RIGHT_CTX:
-                    pcm_chunk = _emit_slice(emitted_frames, emitted_frames + CHUNK_FRAMES, include_tail=False)
-                    emitted_frames += CHUNK_FRAMES
+                chunk_target = 4 if emitted_frames == 0 else CHUNK_FRAMES
+                if total_frames - emitted_frames >= chunk_target + RIGHT_CTX:
+                    pcm_chunk = _emit_slice(emitted_frames, emitted_frames + chunk_target, include_tail=False)
+                    emitted_frames += chunk_target
                     if pcm_chunk:
                         yield pcm_chunk
 

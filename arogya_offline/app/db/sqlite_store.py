@@ -25,16 +25,24 @@ from app.db.vector_memory import (
 )
 
 from app.auth.security import (
+    create_jwt_token,
     create_signed_token,
     decrypt_profile_backup,
+    encrypt_audio_bytes,
     encrypt_profile_backup,
     hash_password,
+    mask_email,
+    mask_phone,
     normalize_username,
     sanitize_display_text,
+    verify_jwt_token,
     verify_password,
     verify_signed_token,
 )
 from app.config import settings
+
+
+_MAIN_WAL_READY: set[str] = set()
 
 
 def get_db_path() -> Path:
@@ -43,9 +51,15 @@ def get_db_path() -> Path:
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(get_db_path()), check_same_thread=False, timeout=10.0)
+    db_path = get_db_path()
+    existed = db_path.is_file()
+    key = str(db_path)
+    conn = sqlite3.connect(key, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    if not (existed and key in _MAIN_WAL_READY):
+        conn.execute("PRAGMA journal_mode=WAL;")
+        _MAIN_WAL_READY.add(key)
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
@@ -64,6 +78,9 @@ def init_db() -> None:
             companion_name TEXT NOT NULL DEFAULT 'Arogya',
             voice_id TEXT NOT NULL DEFAULT 'en_female',
             companion_vibe TEXT NOT NULL DEFAULT 'auto',
+            role TEXT NOT NULL DEFAULT 'user',
+            google_sub TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
             password_hash TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             last_login TEXT NOT NULL
@@ -146,6 +163,9 @@ def init_db() -> None:
             id TEXT PRIMARY KEY,
             username TEXT UNIQUE NOT NULL,
             display_name TEXT NOT NULL,
+            phone TEXT NOT NULL DEFAULT '',
+            google_sub TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
             password_hash TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             last_login TEXT NOT NULL
@@ -198,15 +218,101 @@ def init_db() -> None:
         )
     """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS guardian_alert_state (
+            user_id TEXT PRIMARY KEY,
+            consecutive_strain INTEGER NOT NULL DEFAULT 0,
+            last_attention_at TEXT NOT NULL DEFAULT ''
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS guardian_push_tokens (
+            token TEXT PRIMARY KEY,
+            guardian_id TEXT NOT NULL,
+            platform TEXT NOT NULL DEFAULT 'android',
+            provider TEXT NOT NULL DEFAULT 'fcm',
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (guardian_id) REFERENCES guardians(id) ON DELETE CASCADE
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_id TEXT NOT NULL DEFAULT '',
+            actor_role TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL DEFAULT '',
+            target_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'ok',
+            detail TEXT NOT NULL DEFAULT '',
+            ip_address TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS consent_records (
+            user_id TEXT PRIMARY KEY,
+            store_audio INTEGER NOT NULL DEFAULT 0,
+            escalation_notify INTEGER NOT NULL DEFAULT 0,
+            trusted_contact_name TEXT NOT NULL DEFAULT '',
+            trusted_contact_email TEXT NOT NULL DEFAULT '',
+            trusted_contact_phone TEXT NOT NULL DEFAULT '',
+            consent_version TEXT NOT NULL DEFAULT 'v1',
+            consented_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS escalation_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            alert_id INTEGER,
+            severity TEXT NOT NULL,
+            trigger_reason TEXT NOT NULL,
+            quotes_json TEXT NOT NULL DEFAULT '[]',
+            channel TEXT NOT NULL,
+            recipient_masked TEXT NOT NULL DEFAULT '',
+            delivery_status TEXT NOT NULL,
+            consent_snapshot INTEGER NOT NULL DEFAULT 0,
+            reviewed_by TEXT NOT NULL DEFAULT '',
+            reviewer_note TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, last_active DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_messages_sess ON messages(session_id, id ASC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_records_sess ON mental_health_records(session_id, id DESC)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_guardian_alerts_user ON guardian_alerts(user_id, id DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_escalation_events_status ON escalation_events(status, id DESC)")
 
     # Safe additive column migration for existing DBs
     cols = {r[1] for r in cur.execute("PRAGMA table_info(users)").fetchall()}
     if "companion_vibe" not in cols:
         cur.execute("ALTER TABLE users ADD COLUMN companion_vibe TEXT NOT NULL DEFAULT 'auto'")
+    if "role" not in cols:
+        cur.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+    if "google_sub" not in cols:
+        cur.execute("ALTER TABLE users ADD COLUMN google_sub TEXT NOT NULL DEFAULT ''")
+    if "email" not in cols:
+        cur.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+    if "language_pref" not in cols:
+        cur.execute("ALTER TABLE users ADD COLUMN language_pref TEXT NOT NULL DEFAULT 'auto'")
+
+    g_cols = {r[1] for r in cur.execute("PRAGMA table_info(guardians)").fetchall()}
+    if "phone" not in g_cols:
+        cur.execute("ALTER TABLE guardians ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+    if "google_sub" not in g_cols:
+        cur.execute("ALTER TABLE guardians ADD COLUMN google_sub TEXT NOT NULL DEFAULT ''")
+    if "email" not in g_cols:
+        cur.execute("ALTER TABLE guardians ADD COLUMN email TEXT NOT NULL DEFAULT ''")
 
     rec_cols = {r[1] for r in cur.execute("PRAGMA table_info(mental_health_records)").fetchall()}
     if "voice_semitone_std" not in rec_cols:
@@ -331,6 +437,8 @@ def _row_to_user(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
     d.pop("password_hash", None)
     d["has_password"] = bool(row["password_hash"])
+    d["role"] = str(d.get("role") or "user")
+    d["language_pref"] = str(d.get("language_pref") or "auto")
     return d
 
 
@@ -347,22 +455,122 @@ def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
 def list_local_profiles() -> List[Dict[str, Any]]:
     conn = get_connection()
     rows = conn.execute(
-        "SELECT id, username, display_name, companion_name, voice_id, password_hash, last_login "
-        "FROM users ORDER BY last_login DESC"
+        "SELECT id, username, display_name, companion_name, voice_id, role, password_hash, last_login "
+        "FROM users WHERE COALESCE(role, 'user') = 'user' ORDER BY last_login DESC"
     ).fetchall()
     conn.close()
     return [_row_to_user(r) for r in rows]
+
+
+def find_user_by_google(google_sub: str, email: str) -> Optional[Dict[str, Any]]:
+    """Look up an existing user row cleanly by verified google_sub or email."""
+    clean_sub = (google_sub or "").strip()
+    clean_email = (email or "").strip().lower()[:120]
+    if not clean_sub and not clean_email:
+        return None
+    conn = get_connection()
+    try:
+        row = None
+        if clean_sub:
+            row = conn.execute("SELECT * FROM users WHERE google_sub = ?", (clean_sub,)).fetchone()
+        if not row and clean_email:
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (clean_email,)).fetchone()
+        return _row_to_user(row) if row else None
+    finally:
+        conn.close()
+
+
+def upsert_google_user(
+    *,
+    google_sub: str,
+    email: str,
+    display_name: str,
+    role: str = "user",
+    custom_name: Optional[str] = None,
+    password: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Sign in or create a verified Google user (works 100% offline afterwards via 30-day cached token)."""
+    clean_sub = (google_sub or "").strip()
+    clean_email = (email or "").strip().lower()[:120]
+    preferred = (custom_name or "").strip()
+    clean_display = sanitize_display_text(preferred or display_name or clean_email.split("@")[0], max_len=36) or "Friend"
+    clean_role = (role or "user").strip().lower()
+    if clean_role not in {"user", "counsellor", "admin"}:
+        raise ValueError("Invalid account role.")
+    if not clean_sub or not clean_email:
+        raise ValueError("Verified Google account information is missing.")
+
+    now = datetime.now().isoformat()
+    conn = get_connection()
+    user_id = None
+    try:
+        row = conn.execute("SELECT * FROM users WHERE google_sub = ?", (clean_sub,)).fetchone()
+        if not row:
+            row = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (clean_email,)).fetchone()
+
+        if row:
+            user_id = row["id"]
+            conn.execute(
+                "UPDATE users SET google_sub = ?, email = ?, last_login = ? WHERE id = ?",
+                (clean_sub, clean_email, now, user_id),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            out = issue_auth_session(_row_to_user(updated))
+            out["created"] = False
+            return out
+
+        if clean_role == "user":
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE COALESCE(role, 'user') = 'user'"
+            ).fetchone()
+            if cnt_row and int(cnt_row["cnt"]) >= settings.max_local_users:
+                raise ValueError(
+                    f"Prototype limit reached: maximum {settings.max_local_users} separate user accounts allowed on this device."
+                )
+
+        uid_hex = uuid.uuid4().hex[:10]
+        user_id = f"usr_{uid_hex}"
+        base_slug = normalize_username(clean_email.split("@")[0] or clean_display)
+        existing_handle = conn.execute("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (base_slug,)).fetchone()
+        username = f"{base_slug}_{uid_hex[:4]}" if existing_handle else base_slug
+        pw_hash = hash_password(password) if (password and password.strip()) else ""
+
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, companion_name, voice_id, role, google_sub, email, password_hash, created_at, last_login) "
+            "VALUES (?, ?, ?, 'Arogya', 'en_female', ?, ?, ?, ?, ?, ?)",
+            (user_id, username, clean_display, clean_role, clean_sub, clean_email, pw_hash, now, now),
+        )
+        conn.commit()
+        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+
+    vconn = open_user_vault_connection(user_id)
+    try:
+        vconn.execute("INSERT OR IGNORE INTO clinical_profiles (user_id, updated_at) VALUES (?, ?)", (user_id, now))
+        vconn.commit()
+    finally:
+        vconn.close()
+
+    out = issue_auth_session(_row_to_user(user_row))
+    out["created"] = True
+    return out
 
 
 def signup_local_user(
     name: str,
     password: Optional[str] = None,
     handle: Optional[str] = None,
+    role: str = "user",
 ) -> Dict[str, Any]:
-    """Create a new local user with an immutable usr_<uuid10> ID, Argon2id hash, and dedicated per-user vault (max 7)."""
+    """Create a new local user/staff account with an immutable usr_<uuid10> ID, Argon2id hash, and role."""
     clean_display = sanitize_display_text(name, max_len=36)
     if not clean_display:
         raise ValueError("Please enter a valid name.")
+    clean_role = (role or "user").strip().lower()
+    if clean_role not in {"user", "counsellor", "admin"}:
+        raise ValueError("Invalid account role. Must be user, counsellor, or admin.")
 
     uid_hex = uuid.uuid4().hex[:10]
     user_id = f"usr_{uid_hex}"
@@ -370,12 +578,15 @@ def signup_local_user(
     now = datetime.now().isoformat()
 
     conn = get_connection()
-    cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
-    if cnt_row and int(cnt_row["cnt"]) >= settings.max_local_users:
-        conn.close()
-        raise ValueError(
-            f"Prototype limit reached: maximum {settings.max_local_users} separate user accounts allowed on this device."
-        )
+    if clean_role == "user":
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM users WHERE COALESCE(role, 'user') = 'user'"
+        ).fetchone()
+        if cnt_row and int(cnt_row["cnt"]) >= settings.max_local_users:
+            conn.close()
+            raise ValueError(
+                f"Prototype limit reached: maximum {settings.max_local_users} separate user accounts allowed on this device."
+            )
 
     existing_handle = conn.execute(
         "SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (base_slug,)
@@ -391,9 +602,9 @@ def signup_local_user(
 
     pw_hash = hash_password(password) if password else ""
     conn.execute(
-        "INSERT INTO users (id, username, display_name, companion_name, voice_id, password_hash, created_at, last_login) "
-        "VALUES (?, ?, ?, 'Arogya', 'en_female', ?, ?, ?)",
-        (user_id, username, clean_display, pw_hash, now, now),
+        "INSERT INTO users (id, username, display_name, companion_name, voice_id, role, password_hash, created_at, last_login) "
+        "VALUES (?, ?, ?, 'Arogya', 'en_female', ?, ?, ?, ?)",
+        (user_id, username, clean_display, clean_role, pw_hash, now, now),
     )
     conn.commit()
     user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -468,6 +679,7 @@ def login_local_user(
 
 def issue_auth_session(user: Dict[str, Any]) -> Dict[str, Any]:
     token, exp_ts = create_signed_token(user["id"])
+    jwt_tok, _ = create_jwt_token(user["id"], role=str(user.get("role") or "user"))
     now = datetime.now().isoformat()
     expires_at = datetime.fromtimestamp(exp_ts).isoformat()
 
@@ -478,20 +690,34 @@ def issue_auth_session(user: Dict[str, Any]) -> Dict[str, Any]:
     )
     conn.commit()
     conn.close()
-    return {"user": user, "session_token": token}
+    return {
+        "user": user,
+        "session_token": token,
+        "access_token": jwt_tok,
+        "token_type": "bearer",
+    }
 
 
 def get_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
     if not token:
         return None
-    if not verify_signed_token(token):
+    clean_tok = token.strip()
+    jwt_claims = verify_jwt_token(clean_tok)
+    if jwt_claims:
+        sub = str(jwt_claims.get("sub") or "")
+        if sub.startswith("usr_"):
+            user = get_user_by_id(sub)
+            if user:
+                return user
+        return None
+    if not verify_signed_token(clean_tok):
         return None
     conn = get_connection()
     now = datetime.now().isoformat()
     row = conn.execute(
         "SELECT u.* FROM users u JOIN user_sessions s ON u.id = s.user_id "
         "WHERE s.token = ? AND s.expires_at > ?",
-        (token.strip(), now),
+        (clean_tok, now),
     ).fetchone()
     conn.close()
     return _row_to_user(row) if row else None
@@ -519,6 +745,10 @@ def delete_local_user(user_id: str, password: Optional[str] = None, force: bool 
                 raise PermissionError("Incorrect password or PIN to delete this profile.")
         conn.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM session_registry WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM consent_records WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM guardian_links WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM guardian_pair_codes WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM guardian_alert_state WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
         conn.commit()
     finally:
@@ -539,6 +769,7 @@ def update_user_preferences(
     companion_name: Optional[str] = None,
     voice_id: Optional[str] = None,
     companion_vibe: Optional[str] = None,
+    language_pref: Optional[str] = None,
 ) -> Dict[str, Any]:
     conn = get_connection()
     if companion_name:
@@ -549,6 +780,8 @@ def update_user_preferences(
         conn.execute("UPDATE users SET voice_id = ? WHERE id = ?", (clean_voice, user_id))
     if companion_vibe in {"auto", "peer_buddy", "warm_family"}:
         conn.execute("UPDATE users SET companion_vibe = ? WHERE id = ?", (companion_vibe, user_id))
+    if language_pref and language_pref.strip().lower() in {"auto", "en", "te", "ta", "hi"}:
+        conn.execute("UPDATE users SET language_pref = ? WHERE id = ?", (language_pref.strip().lower(), user_id))
     conn.commit()
     row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     conn.close()
@@ -796,10 +1029,12 @@ def save_turn_evaluation(
     vocal_adjustment: float = 0.0,
     is_meaningful_turn: bool = True,
     resolved_stressor: Optional[str] = None,
+    screening: Optional[Dict[str, Any]] = None,
+    index_memory: bool = True,
 ) -> None:
     """Persist messages, grounded words+voice evaluation, session wellness/title, and per-user vector memory."""
     now = datetime.now().isoformat()
-    conn = open_user_vault_connection(user_id)
+    conn = open_user_vault_connection(user_id, load_vec=False)
     clean_strengths = [str(s).strip()[:80] for s in (strengths or []) if str(s).strip()]
     indexed_facts: List[str] = []
     ac = acoustic_features or {}
@@ -862,7 +1097,7 @@ def save_turn_evaluation(
         ).fetchone()
         curr_title = sess_row["title"] if sess_row else "New Conversation"
         new_title = curr_title
-        if conversation_title and curr_title in {"New Conversation", "Emotional Wellness Reflection", "Check-in"}:
+        if conversation_title and curr_title in {"New Conversation", "Voice Conversation", "Emotional Wellness Reflection", "Check-in"}:
             clean_t = sanitize_display_text(conversation_title, max_len=64)
             if clean_t:
                 new_title = clean_t
@@ -947,18 +1182,40 @@ def save_turn_evaluation(
             """,
             (user_id, key_context, json.dumps(stressors), json.dumps(coping), json.dumps(lore_obj), base_w, now),
         )
+        if isinstance(screening, dict):
+            conn.execute(
+                "INSERT INTO screening_assessments "
+                "(session_id, risk_level, risk_probability, phq9_score, phq9_severity, gad7_score, gad7_severity, "
+                "phq9_items_json, gad7_items_json, reasons_json, speech_rate_sps, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    str(screening.get("risk_level") or "low"),
+                    float(screening.get("risk_probability") or 0.0),
+                    int(screening.get("phq9_score") or 0),
+                    str(screening.get("phq9_severity") or "Minimal"),
+                    int(screening.get("gad7_score") or 0),
+                    str(screening.get("gad7_severity") or "Minimal"),
+                    json.dumps(screening.get("phq9_items") or {}, ensure_ascii=False),
+                    json.dumps(screening.get("gad7_items") or {}, ensure_ascii=False),
+                    json.dumps(screening.get("reasons") or [], ensure_ascii=False),
+                    float(screening["speech_rate_sps"]) if screening.get("speech_rate_sps") is not None else None,
+                    now,
+                ),
+            )
         conn.commit()
     finally:
         conn.close()
 
     # Index semantic memories exclusively inside this user's own sqlite-vec vault (Phase 5)
-    try:
-        for f_txt in indexed_facts:
-            index_user_memory(user_id, session_id, "fact", f_txt)
-        if user_text and len(user_text.strip().split()) >= 5 and not _COMPANION_ALIAS_NOISE_RE.search(user_text):
-            index_user_memory(user_id, session_id, "turn", user_text.strip())
-    except Exception:
-        pass
+    if index_memory:
+        try:
+            for f_txt in indexed_facts:
+                index_user_memory(user_id, session_id, "fact", f_txt)
+            if user_text and len(user_text.strip().split()) >= 5 and not _COMPANION_ALIAS_NOISE_RE.search(user_text):
+                index_user_memory(user_id, session_id, "turn", user_text.strip())
+        except Exception:
+            pass
 
 
 _QUERY_STOPWORDS = {
@@ -1336,18 +1593,18 @@ def get_session_insights(user_id: str, session_id: str) -> Dict[str, Any]:
     finally:
         conn.close()
 
+    from app.companion.scoring import is_meaningful_symptom_quote
+
     evidence = json.loads(rec["evidence_json"]) if (rec and rec["evidence_json"]) else {}
     dimensions = []
     for k, lbl in _DIM_LABELS.items():
         info = evidence.get(k) if isinstance(evidence, dict) else {}
-        dimensions.append(
-            {
-                "key": k,
-                "label": lbl,
-                "score": int(info.get("score") or 0) if isinstance(info, dict) else 0,
-                "quote": str(info.get("quote") or "") if isinstance(info, dict) else "",
-            }
-        )
+        sc = int(info.get("score") or 0) if isinstance(info, dict) else 0
+        qt = str(info.get("quote") or "").strip() if isinstance(info, dict) else ""
+        if sc <= 0 or not is_meaningful_symptom_quote(k, qt):
+            sc = 0
+            qt = ""
+        dimensions.append({"key": k, "label": lbl, "score": sc, "quote": qt})
     v_src = voice_rec or rec
     voice_bio = None
     if v_src and (v_src["voice_semitone_std"] is not None or v_src["voice_bpm"] is not None or v_src["voice_tone_label"]):
@@ -1432,8 +1689,10 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
         rd = dict(rec)
         records_by_sess.setdefault(rd["session_id"], []).append(rd)
 
+    from app.companion.scoring import is_meaningful_symptom_quote
+
     dim_accum: Dict[str, Dict[str, Any]] = {
-        k: {"label": lbl, "scores": [], "quotes": []} for k, lbl in _DIM_LABELS.items()
+        k: {"label": lbl, "scores": [], "flagged_scores": [], "quotes": []} for k, lbl in _DIM_LABELS.items()
     }
     timeline_points: List[Dict[str, Any]] = []
     semitones_all: List[float] = []
@@ -1464,13 +1723,23 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
         sess_heaviness: List[int] = []
         sess_quotes: List[str] = []
         sess_reasons: Dict[str, Dict[str, Any]] = {}
+        sess_strengths: List[str] = []
+        min_vocal_adj = 0.0
 
         for r in recs:
+            try:
+                v_adj = float(r.get("vocal_adjustment") or 0.0)
+                if v_adj < min_vocal_adj:
+                    min_vocal_adj = v_adj
+            except Exception:
+                pass
             try:
                 s_list = json.loads(r.get("strengths_json") or "[]")
                 for item in s_list:
                     if item and item not in observed_strengths:
                         observed_strengths.append(str(item))
+                    if item and str(item) not in sess_strengths:
+                        sess_strengths.append(str(item))
             except Exception:
                 pass
 
@@ -1484,13 +1753,16 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
             for dim, info in ev.items():
                 if dim not in dim_accum or not isinstance(info, dict):
                     continue
-                score = int(info.get("score") or 0)
+                raw_score = int(info.get("score") or 0)
                 quote = str(info.get("quote") or "").strip()
+                valid_hit = raw_score > 0 and is_meaningful_symptom_quote(dim, quote)
+                score = raw_score if valid_hit else 0
                 dim_accum[dim]["scores"].append(score)
-                if score > 0:
-                    if quote and quote not in dim_accum[dim]["quotes"]:
+                if valid_hit:
+                    dim_accum[dim]["flagged_scores"].append(score)
+                    if quote not in dim_accum[dim]["quotes"]:
                         dim_accum[dim]["quotes"].append(quote)
-                    if quote and quote not in sess_quotes:
+                    if quote not in sess_quotes:
                         sess_quotes.append(quote)
                     prev = sess_reasons.get(dim)
                     if prev is None or score > prev["score"]:
@@ -1515,15 +1787,21 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
         avg_pitch = round(float(np.mean(s_semis)), 2) if s_semis else None
         reasons_list = sorted(sess_reasons.values(), key=lambda x: x["score"], reverse=True)
         because_items = [
-            f'{item["label"]} (Level {item["score"]}/3)' + (f' - "{item["quote"]}"' if item.get("quote") else "")
+            f'{item["label"]} ({item["score"]}/3: "{item["quote"]}")'
             for item in reasons_list
         ]
         if because_items:
             because_summary = " • ".join(because_items[:3])
+            if min_vocal_adj <= -5.0:
+                because_summary += " • Vocal tone also sounded strained/tired"
+        elif min_vocal_adj <= -5.0:
+            because_summary = "Vocal pace and pitch sounded low-energy or strained (no explicit distress words)."
+        elif session_wellness is not None and session_wellness >= 84 and sess_strengths:
+            because_summary = f"Positive session: calm mood with resilience ({', '.join(sess_strengths[:2])})."
         elif session_wellness is not None and session_wellness >= 75:
-            because_summary = "Balanced mood: no elevated tension, fatigue, or heavy signals detected."
+            because_summary = "Casual everyday chat — no stress, worry, or sleep concerns noticed."
         else:
-            because_summary = "Normal check-in dialogue recorded."
+            because_summary = "Brief check-in conversation with mild low-energy cues."
 
         timeline_points.append(
             {
@@ -1531,6 +1809,7 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
                 "title": s.get("title") or "Conversation",
                 "date": str(s.get("created_at") or "")[:10],
                 "time": str(s.get("created_at") or "")[11:16] if len(str(s.get("created_at") or "")) >= 16 else "",
+                "last_active": str(s.get("last_active") or s.get("created_at") or ""),
                 "wellness": session_wellness,
                 "dominant_emotion": s.get("dominant_emotion") or "Calm",
                 "reflections_count": len(recs),
@@ -1548,8 +1827,20 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
 
     total_sessions = len(session_rows)
     total_reflections = len(record_rows)
-    valid_wellness = [p["wellness"] for p in timeline_points if p.get("wellness") is not None and p["reflections_count"] > 0]
+    scored_points = [p for p in timeline_points if p.get("wellness") is not None and p["reflections_count"] > 0]
+    valid_wellness = [p["wellness"] for p in scored_points]
     baseline = round(float(cp["baseline_wellness"]), 1) if cp and cp["baseline_wellness"] is not None else 75.0
+
+    latest_session = (
+        max(scored_points, key=lambda p: (str(p.get("last_active") or ""), str(p.get("date") or ""), str(p.get("time") or "")))
+        if scored_points
+        else None
+    )
+    cutoff_24h = (datetime.now() - timedelta(hours=24)).isoformat()
+    ongoing_points = [p for p in scored_points if str(p.get("last_active") or "") >= cutoff_24h]
+    if not ongoing_points and latest_session is not None:
+        ongoing_points = [latest_session]
+    lowest_ongoing = min(ongoing_points, key=lambda p: float(p["wellness"])) if ongoing_points else None
 
     if valid_wellness:
         lifetime_avg = int(round(float(np.mean(valid_wellness))))
@@ -1576,8 +1867,11 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
         {
             "key": k,
             "label": data["label"],
-            "average_score": round(float(np.mean(data["scores"])), 2) if data["scores"] else 0.0,
+            "average_score": round(float(np.mean(data["flagged_scores"])), 1)
+            if data["flagged_scores"]
+            else 0.0,
             "max_score": 3.0,
+            "flagged_count": len(data["flagged_scores"]),
             "quote_count": len(data["quotes"]),
             "quotes": data["quotes"][:3],
         }
@@ -1631,6 +1925,12 @@ def get_analytics_summary(user_id: str) -> Dict[str, Any]:
             "grounding_count": grounding_count,
             "grounding_minutes": grounding_minutes,
             "checkin_count": checkin_count,
+            "latest_session_wellness": latest_session["wellness"] if latest_session else None,
+            "latest_session_id": latest_session["session_id"] if latest_session else None,
+            "latest_session_title": latest_session["title"] if latest_session else None,
+            "lowest_ongoing_wellness": lowest_ongoing["wellness"] if lowest_ongoing else None,
+            "lowest_ongoing_session_id": lowest_ongoing["session_id"] if lowest_ongoing else None,
+            "lowest_ongoing_session_title": lowest_ongoing["title"] if lowest_ongoing else None,
         },
         "profile": {
             "user_name": user_row["display_name"] if user_row else "Guest Space",
@@ -1907,12 +2207,34 @@ def import_user_backup_bundle(raw_bytes: bytes, passphrase: str) -> Dict[str, An
 # Guardian Accounts, One-Time Pairing, Full-Rationale Reports & Alerts
 # ---------------------------------------------------------------------------
 
+def _clean_phone_input(raw: Optional[str]) -> str:
+    return re.sub(r"[^0-9+\-\s()]", "", (raw or "").strip())[:24]
+
+
+def _phone_digits(raw: Optional[str]) -> str:
+    return re.sub(r"\D", "", raw or "")
+
+
+def _phones_match(a: Optional[str], b: Optional[str]) -> bool:
+    da = _phone_digits(a)
+    db = _phone_digits(b)
+    if not da or not db:
+        return False
+    if da == db:
+        return True
+    return len(da) >= 10 and len(db) >= 10 and da[-10:] == db[-10:]
+
+
 def _row_to_guardian(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row["display_name"],
+        "phone": row["phone"] if "phone" in keys else "",
+        "email": row["email"] if "email" in keys else "",
         "has_password": bool(row["password_hash"]),
+        "has_google": bool(row["google_sub"]) if "google_sub" in keys else False,
         "role": "guardian",
         "created_at": row["created_at"],
         "last_login": row["last_login"],
@@ -1922,14 +2244,87 @@ def _row_to_guardian(row: sqlite3.Row) -> Dict[str, Any]:
 def list_guardians() -> List[Dict[str, Any]]:
     conn = get_connection()
     rows = conn.execute(
-        "SELECT id, username, display_name, password_hash, created_at, last_login FROM guardians ORDER BY last_login DESC"
+        "SELECT id, username, display_name, phone, email, google_sub, password_hash, created_at, last_login "
+        "FROM guardians ORDER BY last_login DESC"
     ).fetchall()
     conn.close()
     return [_row_to_guardian(r) for r in rows]
 
 
+def find_guardian_by_google(google_sub: str, email: str) -> Optional[Dict[str, Any]]:
+    """Look up an existing Guardian account cleanly by google_sub or email."""
+    clean_sub = (google_sub or "").strip()
+    clean_email = (email or "").strip().lower()[:120]
+    if not clean_sub and not clean_email:
+        return None
+    conn = get_connection()
+    try:
+        row = None
+        if clean_sub:
+            row = conn.execute("SELECT * FROM guardians WHERE google_sub = ?", (clean_sub,)).fetchone()
+        if not row and clean_email:
+            row = conn.execute("SELECT * FROM guardians WHERE LOWER(email) = LOWER(?)", (clean_email,)).fetchone()
+        return _row_to_guardian(row) if row else None
+    finally:
+        conn.close()
+
+
+def upsert_google_guardian(
+    *,
+    google_sub: str,
+    email: str,
+    display_name: str,
+    custom_name: Optional[str] = None,
+    password: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify & store a Guardian's Google account + verified Gmail so linked urgent alerts email them automatically."""
+    clean_sub = (google_sub or "").strip()
+    clean_email = (email or "").strip().lower()[:120]
+    preferred = (custom_name or "").strip()
+    clean_display = sanitize_display_text(preferred or display_name or clean_email.split("@")[0], max_len=36) or "Guardian"
+    if not clean_sub or not clean_email:
+        raise ValueError("Verified Google account information is missing.")
+
+    now = datetime.now().isoformat()
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT * FROM guardians WHERE google_sub = ?", (clean_sub,)).fetchone()
+        if not row:
+            row = conn.execute("SELECT * FROM guardians WHERE LOWER(email) = LOWER(?)", (clean_email,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE guardians SET google_sub = ?, email = ?, last_login = ? WHERE id = ?",
+                (clean_sub, clean_email, now, row["id"]),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM guardians WHERE id = ?", (row["id"],)).fetchone()
+            out = _issue_guardian_session(_row_to_guardian(updated))
+            out["created"] = False
+            return out
+
+        gid_hex = uuid.uuid4().hex[:10]
+        guardian_id = f"grd_{gid_hex}"
+        base_slug = normalize_username(clean_email.split("@")[0] or clean_display)
+        existing_handle = conn.execute("SELECT id FROM guardians WHERE LOWER(username) = LOWER(?)", (base_slug,)).fetchone()
+        username = f"{base_slug}_{gid_hex[:4]}" if existing_handle else base_slug
+        pw_hash = hash_password(password) if (password and password.strip()) else ""
+        conn.execute(
+            "INSERT INTO guardians (id, username, display_name, google_sub, email, password_hash, created_at, last_login) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (guardian_id, username, clean_display, clean_sub, clean_email, pw_hash, now, now),
+        )
+        conn.commit()
+        created = conn.execute("SELECT * FROM guardians WHERE id = ?", (guardian_id,)).fetchone()
+    finally:
+        conn.close()
+    out = _issue_guardian_session(_row_to_guardian(created))
+    out["created"] = True
+    return out
+
+
 def _issue_guardian_session(guardian: Dict[str, Any]) -> Dict[str, Any]:
     token, exp_ts = create_signed_token(guardian["id"])
+    jwt_tok, _ = create_jwt_token(guardian["id"], role="guardian")
     now = datetime.now().isoformat()
     expires_at = datetime.fromtimestamp(exp_ts).isoformat()
     conn = get_connection()
@@ -1939,25 +2334,56 @@ def _issue_guardian_session(guardian: Dict[str, Any]) -> Dict[str, Any]:
     )
     conn.commit()
     conn.close()
-    return {"guardian": guardian, "session_token": token}
+    linked = list_guardian_linked_users(guardian["id"])
+    return {
+        "guardian": guardian,
+        "session_token": token,
+        "access_token": jwt_tok,
+        "token_type": "bearer",
+        "linked_users": linked,
+    }
 
 
 def signup_guardian(
-    name: str,
+    name: str = "",
     password: Optional[str] = None,
     handle: Optional[str] = None,
+    phone: Optional[str] = None,
+    email: Optional[str] = None,
 ) -> Dict[str, Any]:
+    clean_phone = _clean_phone_input(phone)
+    clean_email = (email or "").strip()[:120]
     clean_display = sanitize_display_text(name, max_len=36)
+    if not clean_display and clean_phone:
+        digits = _phone_digits(clean_phone)
+        clean_display = f"Guardian {digits[-4:]}" if len(digits) >= 4 else "Guardian"
     if not clean_display:
-        raise ValueError("Please enter your Guardian name.")
+        raise ValueError("Please enter your Guardian name or phone number.")
+    if clean_phone and not _phone_digits(clean_phone):
+        raise ValueError("Phone number should contain digits.")
 
     gid_hex = uuid.uuid4().hex[:10]
     guardian_id = f"grd_{gid_hex}"
-    base_slug = normalize_username(handle or name)
+    base_slug = normalize_username(handle or clean_display or _phone_digits(clean_phone))
     now = datetime.now().isoformat()
 
     conn = get_connection()
     try:
+        if clean_phone:
+            for prow in conn.execute(
+                "SELECT id, phone FROM guardians WHERE TRIM(COALESCE(phone, '')) != ''"
+            ).fetchall():
+                if _phones_match(prow["phone"], clean_phone):
+                    raise ValueError(
+                        f"A Guardian account with phone '{clean_phone}' already exists. Please use Sign In to keep your paired connection."
+                    )
+        existing_display = conn.execute(
+            "SELECT id FROM guardians WHERE LOWER(display_name) = LOWER(?)", (clean_display,)
+        ).fetchone()
+        if existing_display and not handle:
+            raise ValueError(
+                f"Guardian account '{clean_display}' already exists. Please use Sign In to keep your paired connection."
+            )
         existing_handle = conn.execute(
             "SELECT id FROM guardians WHERE LOWER(username) = LOWER(?)", (base_slug,)
         ).fetchone()
@@ -1967,9 +2393,9 @@ def signup_guardian(
 
         pw_hash = hash_password(password) if password else ""
         conn.execute(
-            "INSERT INTO guardians (id, username, display_name, password_hash, created_at, last_login) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (guardian_id, username, clean_display, pw_hash, now, now),
+            "INSERT INTO guardians (id, username, display_name, phone, email, password_hash, created_at, last_login) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (guardian_id, username, clean_display, clean_phone, clean_email, pw_hash, now, now),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM guardians WHERE id = ?", (guardian_id,)).fetchone()
@@ -1987,7 +2413,7 @@ def login_guardian(
     clean_id = (identifier or "").strip()
     clean_gid = (guardian_id or "").strip()
     if not clean_id and not clean_gid:
-        raise ValueError("Please enter your Guardian name.")
+        raise ValueError("Please enter your Guardian phone number or name.")
 
     conn = get_connection()
     try:
@@ -1996,18 +2422,27 @@ def login_guardian(
             row = conn.execute("SELECT * FROM guardians WHERE id = ?", (clean_gid,)).fetchone()
         if not row and clean_id:
             row = conn.execute("SELECT * FROM guardians WHERE id = ?", (clean_id,)).fetchone()
+        if not row and clean_id and len(_phone_digits(clean_id)) >= 7:
+            for prow in conn.execute(
+                "SELECT * FROM guardians WHERE TRIM(COALESCE(phone, '')) != ''"
+            ).fetchall():
+                if _phones_match(prow["phone"], clean_id):
+                    row = prow
+                    break
         if not row and clean_id:
             matches = conn.execute(
                 "SELECT * FROM guardians WHERE LOWER(display_name) = LOWER(?)", (clean_id,)
             ).fetchall()
             if len(matches) > 1:
-                raise ValueError("Multiple guardian profiles use that name. Tap your card to select yours.")
+                raise ValueError("Multiple guardian profiles use that name. Sign in with your Phone Number or tap your profile.")
             if len(matches) == 1:
                 row = matches[0]
             else:
                 row = conn.execute("SELECT * FROM guardians WHERE LOWER(username) = LOWER(?)", (clean_id,)).fetchone()
+        if not row and clean_id and "@" in clean_id:
+            row = conn.execute("SELECT * FROM guardians WHERE LOWER(email) = LOWER(?)", (clean_id,)).fetchone()
         if not row:
-            raise LookupError("Guardian account not found. Tap Create Account first.")
+            raise LookupError("Guardian account not found. Tap New Guardian? Create Account first.")
 
         stored_hash = row["password_hash"] or ""
         if stored_hash and (not password or not verify_password(stored_hash, password)):
@@ -2023,10 +2458,68 @@ def login_guardian(
     return _issue_guardian_session(_row_to_guardian(updated))
 
 
+def update_guardian_profile(
+    guardian_id: str,
+    *,
+    display_name: Optional[str] = None,
+    phone: Optional[str] = None,
+    email: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update Guardian display name, phone number, and/or alert email cleanly at any time."""
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT * FROM guardians WHERE id = ?", (guardian_id,)).fetchone()
+        if not row:
+            raise LookupError("Guardian account not found.")
+
+        next_name = row["display_name"]
+        if display_name is not None:
+            cleaned = sanitize_display_text(display_name, max_len=36)
+            if not cleaned:
+                raise ValueError("Display name cannot be empty.")
+            next_name = cleaned
+
+        next_phone = row["phone"] if "phone" in row.keys() else ""
+        if phone is not None:
+            cleaned_phone = _clean_phone_input(phone)
+            if cleaned_phone:
+                for other in conn.execute(
+                    "SELECT id, phone FROM guardians WHERE id != ? AND TRIM(COALESCE(phone, '')) != ''",
+                    (guardian_id,),
+                ).fetchall():
+                    if _phones_match(other["phone"], cleaned_phone):
+                        raise ValueError("That phone number is already used by another Guardian profile.")
+            next_phone = cleaned_phone
+
+        next_email = row["email"] if "email" in row.keys() else ""
+        if email is not None:
+            next_email = (email or "").strip()[:120]
+
+        conn.execute(
+            "UPDATE guardians SET display_name = ?, phone = ?, email = ? WHERE id = ?",
+            (next_name, next_phone, next_email, guardian_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM guardians WHERE id = ?", (guardian_id,)).fetchone()
+        return _row_to_guardian(updated)
+    finally:
+        conn.close()
+
+
 def get_guardian_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
     if not token:
         return None
-    subject = verify_signed_token(token)
+    clean_tok = token.strip()
+    jwt_claims = verify_jwt_token(clean_tok)
+    if jwt_claims:
+        sub = str(jwt_claims.get("sub") or "")
+        if not sub.startswith("grd_"):
+            return None
+        conn = get_connection()
+        row = conn.execute("SELECT * FROM guardians WHERE id = ?", (sub,)).fetchone()
+        conn.close()
+        return _row_to_guardian(row) if row else None
+    subject = verify_signed_token(clean_tok)
     if not subject or not subject.startswith("grd_"):
         return None
     conn = get_connection()
@@ -2034,7 +2527,7 @@ def get_guardian_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
     row = conn.execute(
         "SELECT g.* FROM guardians g JOIN guardian_sessions s ON g.id = s.guardian_id "
         "WHERE s.token = ? AND s.expires_at > ?",
-        (token.strip(), now),
+        (clean_tok, now),
     ).fetchone()
     conn.close()
     return _row_to_guardian(row) if row else None
@@ -2097,6 +2590,18 @@ def redeem_guardian_pair_code(guardian_id: str, code: str) -> Dict[str, Any]:
             "ON CONFLICT(user_id, guardian_id) DO UPDATE SET status = 'active'",
             (user_id, guardian_id, now_iso),
         )
+        # Default urgent alert consent ON once linked unless user already saved a preference.
+        existing_consent = conn.execute(
+            "SELECT 1 FROM consent_records WHERE user_id = ? LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if not existing_consent:
+            conn.execute(
+                "INSERT INTO consent_records (user_id, store_audio, escalation_notify, trusted_contact_name, "
+                "trusted_contact_email, trusted_contact_phone, consent_version, consented_at, updated_at) "
+                "VALUES (?, 0, 1, '', '', '', 'v1', ?, ?)",
+                (user_id, now_iso, now_iso),
+            )
         u_row = conn.execute("SELECT id, display_name FROM users WHERE id = ?", (user_id,)).fetchone()
         conn.commit()
     finally:
@@ -2130,6 +2635,26 @@ def get_linked_guardian_ids(user_id: str) -> List[str]:
     return [str(r["guardian_id"]) for r in rows]
 
 
+def get_linked_guardian_emails(user_id: str) -> List[Dict[str, str]]:
+    """Return verified notification email addresses for actively linked Guardians."""
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT g.id AS guardian_id, g.display_name, g.email "
+        "FROM guardian_links l JOIN guardians g ON l.guardian_id = g.id "
+        "WHERE l.user_id = ? AND l.status = 'active' AND TRIM(COALESCE(g.email, '')) != ''",
+        (user_id,),
+    ).fetchall()
+    conn.close()
+    return [
+        {
+            "guardian_id": str(r["guardian_id"]),
+            "display_name": str(r["display_name"] or "Guardian"),
+            "email": str(r["email"]).strip(),
+        }
+        for r in rows
+    ]
+
+
 def evaluate_and_record_guardian_alert(
     *,
     user_id: str,
@@ -2139,8 +2664,12 @@ def evaluate_and_record_guardian_alert(
     user_text: str = "",
     is_crisis: bool = False,
     tone_label: str = "",
+    confirmed_checkin: bool = False,
+    cooldown_minutes: int = 30,
 ) -> Optional[Dict[str, Any]]:
-    """Persist an alert with verbatim quotes ('Why') when crisis or high emotional strain occurs."""
+    """Persist a smart alert with crisis priority, 2-turn confirmation, and attention cooldown."""
+    from app.companion.scoring import is_meaningful_symptom_quote
+
     quotes: List[str] = []
     reason_parts: List[str] = []
     max_dim_score = 0
@@ -2150,41 +2679,95 @@ def evaluate_and_record_guardian_alert(
                 continue
             sc = int(val.get("score") or 0)
             q = str(val.get("quote") or "").strip()
-            if sc > max_dim_score:
-                max_dim_score = sc
-            if sc >= 1 and q:
+            if sc > 0 and is_meaningful_symptom_quote(dim, q):
+                if sc > max_dim_score:
+                    max_dim_score = sc
                 lbl = _DIM_LABELS.get(dim, dim.replace("_", " ").title())
                 reason_parts.append(f"{lbl} ({sc}/3)")
                 if q not in quotes:
                     quotes.append(q[:180])
 
-    if not quotes and user_text.strip():
+    if not quotes and user_text.strip() and (is_crisis or wellness_score < 58.0):
         quotes.append(user_text.strip()[:180])
 
-    severity = None
-    title = ""
-    if is_crisis:
-        severity = "critical"
-        title = "Immediate Safety Support Triggered"
-    elif wellness_score < 58.0 or max_dim_score >= 2:
-        severity = "attention"
-        title = f"Elevated {dominant_state or 'Strain'} Detected"
-    else:
-        return None
-
-    tone_txt = f" · Vocal tone: {tone_label}" if tone_label else ""
-    reason = "; ".join(reason_parts[:3]) if reason_parts else f"Wellness dipped to {int(round(wellness_score))}/100 ({dominant_state})."
-    reason = f"{reason}{tone_txt}".strip()
-    now = datetime.now().isoformat()
-
+    now_dt = datetime.now()
+    now_iso = now_dt.isoformat()
     conn = get_connection()
     try:
+        state_row = conn.execute(
+            "SELECT consecutive_strain, last_attention_at FROM guardian_alert_state WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        curr_streak = int(state_row["consecutive_strain"]) if state_row else 0
+        last_att_iso = str(state_row["last_attention_at"] or "") if state_row else ""
+
+        def _save_state(streak: int, last_att: str) -> None:
+            conn.execute(
+                "INSERT INTO guardian_alert_state (user_id, consecutive_strain, last_attention_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                "consecutive_strain = excluded.consecutive_strain, last_attention_at = excluded.last_attention_at",
+                (user_id, max(0, int(streak)), last_att),
+            )
+
+        severity = None
+        title = ""
+        if is_crisis:
+            # Critical crisis bypasses 2-turn confirmation and cooldown: instant 0-delay alert.
+            severity = "critical"
+            title = "Immediate Safety Support Triggered"
+            next_streak = 0
+            next_last_att = last_att_iso
+        elif wellness_score < 58.0 or max_dim_score >= 2:
+            next_streak = curr_streak + 1
+            if not confirmed_checkin and next_streak < 2:
+                # Filter out single sarcastic or isolated strained lines; require 2 strained turns.
+                _save_state(next_streak, last_att_iso)
+                conn.commit()
+                return None
+
+            # Respect cooldown window between repeated non-crisis attention alerts.
+            in_cooldown = False
+            if last_att_iso and cooldown_minutes > 0:
+                try:
+                    last_dt = datetime.fromisoformat(last_att_iso)
+                    if (now_dt - last_dt) < timedelta(minutes=cooldown_minutes):
+                        in_cooldown = True
+                except ValueError:
+                    in_cooldown = False
+
+            if in_cooldown:
+                _save_state(next_streak, last_att_iso)
+                conn.commit()
+                return None
+
+            severity = "attention"
+            safe_state = (dominant_state or "").strip()
+            if safe_state.lower() in {"", "calm", "neutral", "warm", "happy", "steady", "balanced", "ok"}:
+                safe_state = "Distress"
+            title = f"Elevated {safe_state} Detected"
+            next_streak = 0
+            next_last_att = now_iso
+        else:
+            if wellness_score >= 65.0 and max_dim_score == 0:
+                _save_state(0, last_att_iso)
+                conn.commit()
+            return None
+
+        tone_txt = f" · Vocal tone: {tone_label}" if tone_label else ""
+        reason = (
+            "; ".join(reason_parts[:3])
+            if reason_parts
+            else f"Wellness dipped to {int(round(wellness_score))}/100 ({dominant_state})."
+        )
+        reason = f"{reason}{tone_txt}".strip()
+
         cur = conn.execute(
             "INSERT INTO guardian_alerts (user_id, severity, title, reason, quotes_json, wellness_score, acknowledged, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-            (user_id, severity, title, reason, json.dumps(quotes[:4]), round(float(wellness_score), 1), now),
+            (user_id, severity, title, reason, json.dumps(quotes[:4]), round(float(wellness_score), 1), now_iso),
         )
         alert_id = int(cur.lastrowid)
+        _save_state(next_streak, next_last_att)
         conn.commit()
     finally:
         conn.close()
@@ -2198,7 +2781,7 @@ def evaluate_and_record_guardian_alert(
         "quotes": quotes[:4],
         "wellness_score": round(float(wellness_score), 1),
         "acknowledged": False,
-        "created_at": now,
+        "created_at": now_iso,
     }
 
 
@@ -2250,8 +2833,129 @@ def acknowledge_guardian_alert(guardian_id: str, alert_id: int) -> bool:
         conn.close()
 
 
+DEFAULT_GUARDIAN_HELPLINE_THRESHOLD = 55.0
+
+GUARDIAN_HELPLINES: List[Dict[str, Any]] = [
+    {
+        "name": "Tele-MANAS (24/7 National Mental Health)",
+        "number": "14416",
+        "display_number": "14416",
+        "scope": "National 24/7 Toll-Free Helpline",
+        "primary": True,
+    },
+    {
+        "name": "KIRAN Mental Health Helpline",
+        "number": "18005990019",
+        "display_number": "1800-599-0019",
+        "scope": "24/7 Free Support (India)",
+        "primary": False,
+    },
+    {
+        "name": "National Emergency Helpline",
+        "number": "112",
+        "display_number": "112",
+        "scope": "Local Police / Ambulance / Crisis",
+        "primary": False,
+    },
+    {
+        "name": "iCall Psychosocial Helpline",
+        "number": "9152987821",
+        "display_number": "9152987821",
+        "scope": "Local Counseling Support (Mon–Sat)",
+        "primary": False,
+    },
+]
+
+
+def build_guardian_helpline_trigger(
+    *,
+    kpis: Optional[Dict[str, Any]] = None,
+    screening: Optional[Dict[str, Any]] = None,
+    alerts: Optional[List[Dict[str, Any]]] = None,
+    threshold: float = DEFAULT_GUARDIAN_HELPLINE_THRESHOLD,
+    live_wellness: Optional[float] = None,
+    session_id: Optional[str] = None,
+    session_title: Optional[str] = None,
+    is_crisis: bool = False,
+) -> Dict[str, Any]:
+    """Compute whether Guardian App should trigger Tele-MANAS (14416) & local helplines from overall or ongoing session drops."""
+    k = kpis or {}
+    scr = screening or {}
+    al_list = alerts or []
+    unacked_critical = next(
+        (a for a in al_list if a.get("severity") == "critical" and not a.get("acknowledged")),
+        None,
+    )
+
+    triggered = False
+    trigger_source: Optional[str] = None
+    trigger_score: Optional[float] = None
+    trig_sid: Optional[str] = session_id or k.get("lowest_ongoing_session_id") or k.get("latest_session_id")
+    trig_title: Optional[str] = session_title or k.get("lowest_ongoing_session_title") or k.get("latest_session_title")
+    reason_summary = ""
+
+    if is_crisis or unacked_critical is not None:
+        triggered = True
+        trigger_source = "critical_alert"
+        trigger_score = float(live_wellness) if live_wellness is not None else float((unacked_critical or {}).get("wellness_score") or 20.0)
+        reason_summary = (
+            (unacked_critical or {}).get("reason")
+            or "Immediate crisis safety phrase detected — connect with Tele-MANAS (14416) right away."
+        )
+    elif str(scr.get("risk_level") or "").lower() == "high":
+        triggered = True
+        trigger_source = "high_risk_screening"
+        cand = live_wellness if live_wellness is not None else (k.get("lowest_ongoing_wellness") or k.get("recent_wellness"))
+        trigger_score = float(cand) if cand is not None else None
+        reason_summary = (
+            f"Distress screening escalated to High Risk (PHQ-9 {scr.get('phq9_score', 0)}/27, "
+            f"GAD-7 {scr.get('gad7_score', 0)}/21)."
+        )
+    elif live_wellness is not None and float(live_wellness) <= threshold:
+        triggered = True
+        trigger_source = "ongoing_session"
+        trigger_score = round(float(live_wellness), 1)
+        reason_summary = f"Ongoing conversation wellness dropped to {int(round(trigger_score))}/100 (limit {int(round(threshold))})."
+    elif k.get("lowest_ongoing_wellness") is not None and float(k["lowest_ongoing_wellness"]) <= threshold:
+        triggered = True
+        trigger_source = "ongoing_session"
+        trigger_score = round(float(k["lowest_ongoing_wellness"]), 1)
+        trig_sid = k.get("lowest_ongoing_session_id") or trig_sid
+        trig_title = k.get("lowest_ongoing_session_title") or trig_title
+        reason_summary = (
+            f"Ongoing chat '{trig_title or 'Active Session'}' wellness dropped to "
+            f"{int(round(trigger_score))}/100 (limit {int(round(threshold))})."
+        )
+    elif k.get("recent_wellness") is not None and float(k["recent_wellness"]) <= threshold:
+        triggered = True
+        trigger_source = "overall_wellness"
+        trigger_score = round(float(k["recent_wellness"]), 1)
+        reason_summary = f"Overall recent wellness dropped to {int(round(trigger_score))}/100 (limit {int(round(threshold))})."
+    elif k.get("lifetime_wellness") is not None and float(k["lifetime_wellness"]) <= threshold:
+        triggered = True
+        trigger_source = "overall_wellness"
+        trigger_score = round(float(k["lifetime_wellness"]), 1)
+        reason_summary = f"Overall lifetime wellness dropped to {int(round(trigger_score))}/100 (limit {int(round(threshold))})."
+
+    return {
+        "triggered": triggered,
+        "threshold": int(round(threshold)),
+        "trigger_source": trigger_source,
+        "trigger_score": trigger_score,
+        "session_id": trig_sid if triggered else None,
+        "session_title": trig_title if triggered else None,
+        "reason": reason_summary,
+        "calm_message": (
+            "Stay calm and breathe steadily. Support is available right now — you do not have to handle this alone. "
+            "Reach out immediately to free, confidential 24/7 support at Tele-MANAS (14416) or a local helpline below."
+        ),
+        "primary_number": "14416",
+        "helplines": GUARDIAN_HELPLINES,
+    }
+
+
 def get_guardian_report_for_user(guardian_id: str, target_user_id: Optional[str] = None) -> Dict[str, Any]:
-    """Return full wellness analysis WITH verbatim 'Why' quotes & alerts exclusively for an authorized linked Guardian."""
+    """Return full wellness analysis WITH verbatim 'Why' quotes, PHQ-9/GAD-7 screening & alerts exclusively for an authorized linked Guardian."""
     linked = list_guardian_linked_users(guardian_id)
     if not linked:
         raise PermissionError("No user profile is linked to this Guardian account yet. Enter a 1-time 6-digit code.")
@@ -2262,23 +2966,32 @@ def get_guardian_report_for_user(guardian_id: str, target_user_id: Optional[str]
 
     summary = get_analytics_summary(chosen_uid)
     alerts = get_guardian_alerts(chosen_uid, limit=25)
+    screening = get_user_screening_summary(chosen_uid)
+    helpline_trigger = build_guardian_helpline_trigger(
+        kpis=summary.get("kpis"),
+        screening=screening,
+        alerts=alerts,
+    )
     return {
         **summary,
         "linked_user": {"id": chosen_uid, "display_name": (summary.get("profile") or {}).get("user_name", "Linked User")},
         "linked_users": linked,
         "alerts": alerts,
         "unacknowledged_alerts": sum(1 for a in alerts if not a["acknowledged"]),
+        "screening": screening,
+        "helpline_trigger": helpline_trigger,
     }
 
 
 def build_guardian_markdown_report(guardian_id: str, target_user_id: Optional[str] = None) -> tuple[str, str]:
-    """Render full-rationale Markdown report including verbatim user quotes & 'Because of What' analysis."""
+    """Render full-rationale Markdown report including verbatim user quotes, PHQ-9/GAD-7 & 'Because of What' analysis."""
     report = get_guardian_report_for_user(guardian_id, target_user_id=target_user_id)
     kpis = report.get("kpis") or {}
     profile = report.get("profile") or {}
     symptoms = report.get("symptoms") or []
     timeline = report.get("timeline") or []
     alerts = report.get("alerts") or []
+    screening = report.get("screening") or {}
     u_name = profile.get("user_name") or "User"
 
     lines = [
@@ -2288,8 +3001,17 @@ def build_guardian_markdown_report(guardian_id: str, target_user_id: Optional[st
         f"- **Trend:** {kpis.get('trajectory_status', 'Steady')} ({kpis.get('trajectory_delta', 0):+g} pts)",
         f"- **Total Sessions / Check-Ins:** {kpis.get('total_sessions', 0)} / {kpis.get('checkin_count', 0)}",
         "",
-        "## Active & Recent Alerts (With Words Used)",
+        "## Validated Distress Screening (PHQ-9 & GAD-7)",
+        f"- **Risk Level:** {str(screening.get('risk_level', 'low')).upper()}",
+        f"- **PHQ-9 Score:** {screening.get('phq9_score', 0)}/27 ({screening.get('phq9_severity', 'Minimal')})",
+        f"- **GAD-7 Score:** {screening.get('gad7_score', 0)}/21 ({screening.get('gad7_severity', 'Minimal')})",
     ]
+    for rsn in screening.get("reasons") or []:
+        lines.append(f"  - *Reason:* {rsn}")
+    lines.extend([
+        "",
+        "## Active & Recent Alerts (With Words Used)",
+    ])
     if alerts:
         for a in alerts[:10]:
             lines.append(f"- **[{a['severity'].upper()}] {a['title']}** ({a['created_at'][:16]}) — {a['reason']}")
@@ -2316,3 +3038,473 @@ def build_guardian_markdown_report(guardian_id: str, target_user_id: Optional[st
 
     safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", u_name)[:24] or "user"
     return "\n".join(lines) + "\n", f"arogya_guardian_report_{safe_name}.md"
+
+
+def save_guardian_push_token(
+    *,
+    guardian_id: str,
+    token: str,
+    platform: str = "android",
+    provider: str = "fcm",
+) -> None:
+    """Register or refresh an encrypted blind-wakeup device push token for a Guardian."""
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        raise ValueError("Push token cannot be empty.")
+    now = datetime.now().isoformat()
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO guardian_push_tokens (token, guardian_id, platform, provider, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(token) DO UPDATE SET "
+            "guardian_id = excluded.guardian_id, platform = excluded.platform, "
+            "provider = excluded.provider, updated_at = excluded.updated_at",
+            (clean_tok, guardian_id, (platform or "android")[:24], (provider or "fcm")[:24], now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_guardian_push_tokens(guardian_ids: List[str]) -> List[Dict[str, Any]]:
+    if not guardian_ids:
+        return []
+    placeholders = ",".join("?" for _ in guardian_ids)
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            f"SELECT token, guardian_id, platform, provider FROM guardian_push_tokens "
+            f"WHERE guardian_id IN ({placeholders})",
+            tuple(guardian_ids),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def delete_guardian_push_token(token: str) -> None:
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return
+    conn = get_connection()
+    try:
+        conn.execute("DELETE FROM guardian_push_tokens WHERE token = ?", (clean_tok,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---- Audit Trail, Consent & Audio Privacy Helpers (R3 + R4) ----
+
+def record_audit_log(
+    *,
+    action: str,
+    actor_id: str = "",
+    actor_role: str = "",
+    target_type: str = "",
+    target_id: str = "",
+    status: str = "ok",
+    detail: str = "",
+    ip_address: str = "",
+) -> None:
+    """Append an immutable audit log entry for security, RBAC, consent, and escalation tracking."""
+    now = datetime.now().isoformat()
+    safe_detail = sanitize_display_text(detail, max_len=240)
+    try:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO audit_logs (actor_id, actor_role, action, target_type, target_id, status, detail, ip_address, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    (actor_id or "")[:64],
+                    (actor_role or "")[:24],
+                    (action or "event")[:64],
+                    (target_type or "")[:32],
+                    (target_id or "")[:64],
+                    (status or "ok")[:32],
+                    safe_detail,
+                    (ip_address or "")[:64],
+                    now,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def list_audit_logs(limit: int = 100, action_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    cap = max(1, min(500, int(limit)))
+    conn = get_connection()
+    try:
+        if action_filter:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs WHERE action = ? ORDER BY id DESC LIMIT ?",
+                (action_filter.strip(), cap),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_user_consent(user_id: str) -> Dict[str, Any]:
+    """Return explicit privacy & escalation consent settings (audio deleted by default)."""
+    default_doc = {
+        "user_id": user_id,
+        "store_audio": False,
+        "escalation_notify": False,
+        "trusted_contact_name": "",
+        "trusted_contact_email": "",
+        "trusted_contact_email_masked": "",
+        "trusted_contact_phone_masked": "",
+        "consent_version": "v1",
+        "consented_at": "",
+        "updated_at": "",
+    }
+    if not user_id or user_id == "guest_user":
+        return default_doc
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT * FROM consent_records WHERE user_id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return default_doc
+    raw_email = row["trusted_contact_email"] or ""
+    raw_phone = row["trusted_contact_phone"] or ""
+    return {
+        "user_id": user_id,
+        "store_audio": bool(row["store_audio"]),
+        "escalation_notify": bool(row["escalation_notify"]),
+        "trusted_contact_name": row["trusted_contact_name"] or "",
+        "trusted_contact_email": raw_email,
+        "trusted_contact_email_masked": mask_email(raw_email),
+        "trusted_contact_phone": raw_phone,
+        "trusted_contact_phone_masked": mask_phone(raw_phone),
+        "consent_version": row["consent_version"] or "v1",
+        "consented_at": row["consented_at"] or "",
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def update_user_consent(
+    user_id: str,
+    *,
+    store_audio: Optional[bool] = None,
+    escalation_notify: Optional[bool] = None,
+    trusted_contact_name: Optional[str] = None,
+    trusted_contact_email: Optional[str] = None,
+    trusted_contact_phone: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not user_id or user_id == "guest_user":
+        raise PermissionError("Sign in with a personal profile before updating consent preferences.")
+    curr = get_user_consent(user_id)
+    next_audio = curr["store_audio"] if store_audio is None else bool(store_audio)
+    next_esc = curr["escalation_notify"] if escalation_notify is None else bool(escalation_notify)
+    next_name = curr["trusted_contact_name"] if trusted_contact_name is None else sanitize_display_text(trusted_contact_name, max_len=64)
+    next_email = curr["trusted_contact_email"] if trusted_contact_email is None else (trusted_contact_email or "").strip()[:120]
+    next_phone = curr.get("trusted_contact_phone", "") if trusted_contact_phone is None else re.sub(r"[^0-9+\-()\s]", "", trusted_contact_phone or "").strip()[:24]
+
+    if next_email and "@" not in next_email:
+        raise ValueError("Please enter a valid trusted-contact email address.")
+    has_linked_contact = bool(get_linked_guardian_emails(user_id))
+    if not has_linked_contact:
+        conn = get_connection()
+        try:
+            has_guardian_or_pair = conn.execute(
+                "SELECT 1 FROM guardian_links WHERE user_id = ? AND status = 'active' LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if not has_guardian_or_pair:
+                has_guardian_or_pair = conn.execute(
+                    "SELECT 1 FROM guardian_pair_codes WHERE user_id = ? LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+            has_linked_contact = bool(has_guardian_or_pair)
+        finally:
+            conn.close()
+    if next_esc and not next_email and not next_phone and not has_linked_contact:
+        raise ValueError("Link a Guardian or enter a trusted-contact email or phone first.")
+
+    now = datetime.now().isoformat()
+    consented_at = curr["consented_at"] or now
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO consent_records (user_id, store_audio, escalation_notify, trusted_contact_name, "
+            "trusted_contact_email, trusted_contact_phone, consent_version, consented_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'v1', ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET store_audio = excluded.store_audio, "
+            "escalation_notify = excluded.escalation_notify, trusted_contact_name = excluded.trusted_contact_name, "
+            "trusted_contact_email = excluded.trusted_contact_email, trusted_contact_phone = excluded.trusted_contact_phone, "
+            "updated_at = excluded.updated_at",
+            (user_id, int(next_audio), int(next_esc), next_name, next_email, next_phone, consented_at, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_user_consent(user_id)
+
+
+def save_consented_audio_blob(user_id: str, session_id: str, raw_pcm_bytes: bytes) -> Optional[str]:
+    """Persist encrypted audio ONLY if the user granted explicit store_audio consent; otherwise return None cleanly."""
+    if not raw_pcm_bytes or not user_id or user_id == "guest_user":
+        return None
+    consent = get_user_consent(user_id)
+    if not consent.get("store_audio"):
+        return None
+    vault_dir = get_user_vault_path(user_id).parent / f"{user_id}_audio"
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    safe_sid = re.sub(r"[^a-zA-Z0-9_-]", "_", session_id or "voice")[:24]
+    out_file = vault_dir / f"{safe_sid}_{ts}.pcm.enc"
+    out_file.write_bytes(encrypt_audio_bytes(raw_pcm_bytes))
+    return out_file.name
+
+
+def record_escalation_event(
+    *,
+    user_id: str,
+    alert_id: Optional[int],
+    severity: str,
+    trigger_reason: str,
+    quotes: List[str],
+    channel: str,
+    recipient_masked: str,
+    delivery_status: str,
+    consent_snapshot: bool,
+) -> Dict[str, Any]:
+    now = datetime.now().isoformat()
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "INSERT INTO escalation_events (user_id, alert_id, severity, trigger_reason, quotes_json, channel, "
+            "recipient_masked, delivery_status, consent_snapshot, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+            (
+                user_id,
+                alert_id,
+                severity,
+                trigger_reason[:240],
+                json.dumps(quotes[:4]),
+                channel[:32],
+                recipient_masked[:120],
+                delivery_status[:64],
+                int(bool(consent_snapshot)),
+                now,
+                now,
+            ),
+        )
+        esc_id = int(cur.lastrowid)
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "id": esc_id,
+        "user_id": user_id,
+        "alert_id": alert_id,
+        "severity": severity,
+        "trigger_reason": trigger_reason,
+        "quotes": quotes[:4],
+        "channel": channel,
+        "recipient_masked": recipient_masked,
+        "delivery_status": delivery_status,
+        "consent_snapshot": bool(consent_snapshot),
+        "status": "open",
+        "created_at": now,
+    }
+
+
+def list_flagged_sessions_for_clinician(limit: int = 50) -> List[Dict[str, Any]]:
+    """Return flagged alerts & escalation events with consent metadata (strictly without raw chat logs)."""
+    cap = max(1, min(200, int(limit)))
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT e.*, u.display_name, u.username, c.escalation_notify, c.trusted_contact_name, c.trusted_contact_email
+            FROM escalation_events e
+            LEFT JOIN users u ON u.id = e.user_id
+            LEFT JOIN consent_records c ON c.user_id = e.user_id
+            ORDER BY CASE WHEN e.severity = 'critical' THEN 0 ELSE 1 END, e.id DESC
+            LIMIT ?
+            """,
+            (cap,),
+        ).fetchall()
+    finally:
+        conn.close()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            qs = json.loads(r["quotes_json"] or "[]")
+        except Exception:
+            qs = []
+        uid = r["user_id"]
+        scr = get_user_screening_summary(uid) if uid else {}
+        out.append(
+            {
+                "id": int(r["id"]),
+                "user_id": uid,
+                "user_label": r["display_name"] or r["username"] or "Anonymous User",
+                "alert_id": r["alert_id"],
+                "severity": r["severity"],
+                "trigger_reason": r["trigger_reason"],
+                "quotes": [str(q) for q in qs if q],
+                "channel": r["channel"],
+                "recipient_masked": r["recipient_masked"],
+                "delivery_status": r["delivery_status"],
+                "consent_snapshot": bool(r["consent_snapshot"]),
+                "current_consent_notify": bool(r["escalation_notify"]) if r["escalation_notify"] is not None else False,
+                "status": r["status"],
+                "reviewed_by": r["reviewed_by"] or "",
+                "reviewer_note": r["reviewer_note"] or "",
+                "screening": scr,
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+        )
+    return out
+
+
+def update_escalation_review(
+    escalation_id: int,
+    *,
+    reviewer_id: str,
+    status: str,
+    note: str = "",
+) -> Optional[Dict[str, Any]]:
+    clean_status = (status or "").strip().lower()
+    if clean_status not in {"open", "reviewing", "resolved", "referred"}:
+        raise ValueError("Invalid status. Allowed: open, reviewing, resolved, referred.")
+    now = datetime.now().isoformat()
+    safe_note = sanitize_display_text(note, max_len=300)
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT id, alert_id FROM escalation_events WHERE id = ?", (escalation_id,)).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE escalation_events SET status = ?, reviewed_by = ?, reviewer_note = ?, updated_at = ? WHERE id = ?",
+            (clean_status, reviewer_id, safe_note, now, escalation_id),
+        )
+        if clean_status in {"resolved", "referred"} and row["alert_id"]:
+            conn.execute("UPDATE guardian_alerts SET acknowledged = 1 WHERE id = ?", (int(row["alert_id"]),))
+        conn.commit()
+        updated = conn.execute("SELECT * FROM escalation_events WHERE id = ?", (escalation_id,)).fetchone()
+    finally:
+        conn.close()
+    return dict(updated) if updated else None
+
+
+# ---- Validated PHQ-9 & GAD-7 Screening Storage Helpers (R2) ----
+
+def _decode_screening_row(r: sqlite3.Row) -> Dict[str, Any]:
+    try:
+        phq_items = json.loads(r["phq9_items_json"] or "{}")
+    except Exception:
+        phq_items = {}
+    try:
+        gad_items = json.loads(r["gad7_items_json"] or "{}")
+    except Exception:
+        gad_items = {}
+    try:
+        reasons = json.loads(r["reasons_json"] or "[]")
+    except Exception:
+        reasons = []
+    return {
+        "session_id": r["session_id"],
+        "risk_level": r["risk_level"] or "low",
+        "risk_probability": round(float(r["risk_probability"] or 0.0), 3),
+        "phq9_score": int(r["phq9_score"] or 0),
+        "phq9_severity": r["phq9_severity"] or "Minimal",
+        "gad7_score": int(r["gad7_score"] or 0),
+        "gad7_severity": r["gad7_severity"] or "Minimal",
+        "phq9_items": phq_items if isinstance(phq_items, dict) else {},
+        "gad7_items": gad_items if isinstance(gad_items, dict) else {},
+        "reasons": [str(x) for x in reasons if x] if isinstance(reasons, list) else [],
+        "speech_rate_sps": r["speech_rate_sps"],
+        "created_at": r["created_at"],
+    }
+
+
+def get_latest_session_screening(user_id: str, session_id: str) -> Optional[Dict[str, Any]]:
+    if not user_id or not session_id or not get_user_vault_path(user_id).is_file():
+        return None
+    vconn = open_user_vault_connection(user_id)
+    try:
+        row = vconn.execute(
+            "SELECT * FROM screening_assessments WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return _decode_screening_row(row) if row else None
+    finally:
+        vconn.close()
+
+
+def save_session_screening(user_id: str, session_id: str, result: Dict[str, Any]) -> None:
+    if not user_id or not session_id or not isinstance(result, dict):
+        return
+    now = datetime.now().isoformat()
+    vconn = open_user_vault_connection(user_id)
+    try:
+        vconn.execute(
+            "INSERT INTO screening_assessments "
+            "(session_id, risk_level, risk_probability, phq9_score, phq9_severity, gad7_score, gad7_severity, "
+            "phq9_items_json, gad7_items_json, reasons_json, speech_rate_sps, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                str(result.get("risk_level") or "low"),
+                float(result.get("risk_probability") or 0.0),
+                int(result.get("phq9_score") or 0),
+                str(result.get("phq9_severity") or "Minimal"),
+                int(result.get("gad7_score") or 0),
+                str(result.get("gad7_severity") or "Minimal"),
+                json.dumps(result.get("phq9_items") or {}, ensure_ascii=False),
+                json.dumps(result.get("gad7_items") or {}, ensure_ascii=False),
+                json.dumps(result.get("reasons") or [], ensure_ascii=False),
+                float(result["speech_rate_sps"]) if result.get("speech_rate_sps") is not None else None,
+                now,
+            ),
+        )
+        vconn.commit()
+    finally:
+        vconn.close()
+
+
+def get_user_screening_summary(user_id: str) -> Dict[str, Any]:
+    """Return latest validated PHQ-9/GAD-7 screening score, risk classification & transparent reasons."""
+    empty = {
+        "risk_level": "low",
+        "risk_probability": 0.0,
+        "phq9_score": 0,
+        "phq9_severity": "Minimal",
+        "gad7_score": 0,
+        "gad7_severity": "Minimal",
+        "phq9_items": {},
+        "gad7_items": {},
+        "reasons": [],
+        "speech_rate_sps": None,
+        "updated_at": "",
+    }
+    if not user_id or not get_user_vault_path(user_id).is_file():
+        return empty
+    vconn = open_user_vault_connection(user_id)
+    try:
+        row = vconn.execute(
+            "SELECT * FROM screening_assessments ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        vconn.close()
+    if not row:
+        return empty
+    doc = _decode_screening_row(row)
+    doc["updated_at"] = doc.pop("created_at", "")
+    return doc

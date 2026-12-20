@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -9,6 +10,7 @@ class UserApiClient {
   String serverUrl = 'http://10.0.2.2:8010';
   String? token;
   Map<String, dynamic>? currentUser;
+  bool profilesHiddenForPrivacy = false;
 
   static String normalizeServerUrl(String raw) {
     var trimmed = raw.trim();
@@ -81,6 +83,7 @@ class UserApiClient {
         .get(Uri.parse('$serverUrl/api/auth/profiles'), headers: _headers(false))
         .timeout(const Duration(seconds: 8));
     final body = _decode(res);
+    profilesHiddenForPrivacy = body['hidden_for_privacy'] == true;
     final list = body['profiles'] as List? ?? const [];
     return list.cast<Map<String, dynamic>>();
   }
@@ -212,12 +215,17 @@ class UserApiClient {
   Future<Map<String, dynamic>> sendTextMessage({
     required String sessionId,
     required String text,
+    String? language,
   }) async {
     final res = await http
         .post(
           Uri.parse('$serverUrl/api/chat/text'),
           headers: _headers(),
-          body: jsonEncode({'session_id': sessionId, 'text': text}),
+          body: jsonEncode({
+            'session_id': sessionId,
+            'text': text,
+            if (language != null && language.isNotEmpty) 'language': language,
+          }),
         )
         .timeout(const Duration(seconds: 60));
     return _decode(res);
@@ -227,6 +235,7 @@ class UserApiClient {
     String? companionName,
     String? voiceId,
     String? companionVibe,
+    String? languagePref,
   }) async {
     final res = await http
         .patch(
@@ -236,6 +245,7 @@ class UserApiClient {
             if (companionName != null) 'companion_name': companionName,
             if (voiceId != null) 'voice_id': voiceId,
             if (companionVibe != null) 'companion_vibe': companionVibe,
+            if (languagePref != null) 'language_pref': languagePref,
           }),
         )
         .timeout(const Duration(seconds: 10));
@@ -294,6 +304,55 @@ class UserApiClient {
         )
         .timeout(const Duration(seconds: 10));
     return _decode(res);
+  }
+
+  Future<Map<String, dynamic>> fetchConsent() async {
+    final res = await http
+        .get(Uri.parse('$serverUrl/api/auth/consent'), headers: _headers(false))
+        .timeout(const Duration(seconds: 8));
+    return _decode(res);
+  }
+
+  Future<Map<String, dynamic>> updateConsent({
+    bool? storeAudio,
+    bool? escalationNotify,
+    String? trustedContactName,
+    String? trustedContactEmail,
+  }) async {
+    final res = await http
+        .put(
+          Uri.parse('$serverUrl/api/auth/consent'),
+          headers: _headers(),
+          body: jsonEncode({
+            if (storeAudio != null) 'store_audio': storeAudio,
+            if (escalationNotify != null) 'escalation_notify': escalationNotify,
+            if (trustedContactName != null) 'trusted_contact_name': trustedContactName,
+            if (trustedContactEmail != null && trustedContactEmail.trim().isNotEmpty)
+              'trusted_contact_email': trustedContactEmail.trim(),
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    return _decode(res);
+  }
+
+  Stream<Uint8List> streamTtsPcm(String text, {String voiceId = 'en_female'}) async* {
+    final client = http.Client();
+    try {
+      final req = http.Request('POST', Uri.parse('$serverUrl/api/tts/stream'));
+      req.headers.addAll(_headers());
+      req.body = jsonEncode({'text': text, 'voice_id': voiceId, 'emotion': ''});
+      final streamed = await client.send(req).timeout(const Duration(seconds: 25));
+      if (streamed.statusCode != 200) return;
+      await for (final chunk in streamed.stream) {
+        if (chunk.isNotEmpty) {
+          yield Uint8List.fromList(chunk);
+        }
+      }
+    } catch (_) {
+      // Ignore network cancellation or transient TTS drop
+    } finally {
+      client.close();
+    }
   }
 
   Future<List<int>?> synthesizeWav(String text, {String voiceId = 'en_female'}) async {

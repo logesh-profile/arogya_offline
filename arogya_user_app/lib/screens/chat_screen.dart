@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../l10n/app_strings.dart';
 import '../services/api_client.dart';
+import '../services/device_tts_helper.dart';
+import '../services/pcm_stream_player.dart';
 import 'live_voice_screen.dart';
 
 class _ChatMsg {
@@ -30,7 +33,9 @@ class ChatScreen extends StatefulWidget {
 class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _msgCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
-  final AudioPlayer _speakerPlayer = AudioPlayer();
+  final PcmStreamPlayer _pcmPlayer = PcmStreamPlayer();
+  final DeviceTtsHelper _deviceTts = DeviceTtsHelper();
+  int _ttsPlayToken = 0;
 
   List<Map<String, dynamic>> _sessions = [];
   String? _currentSessionId;
@@ -38,18 +43,56 @@ class _ChatScreenState extends State<ChatScreen> {
   final List<_ChatMsg> _messages = [];
   bool _sending = false;
   bool _speakerOn = true;
+  String _langPref = 'auto';
+  String _detectedLang = 'en';
+
+  AppStrings get _s => AppStrings.of(_langPref, detectedLang: _detectedLang);
 
   @override
   void initState() {
     super.initState();
+    _langPref = (widget.api.currentUser?['language_pref'] ?? 'auto').toString();
+    _loadLanguageAndOnboarding();
     _loadSessions();
+  }
+
+  Future<void> _loadLanguageAndOnboarding() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedLang = prefs.getString('arogya_language_pref');
+      final onboardDone = prefs.getBool('arogya_user_onboard_done') ?? false;
+      if (!mounted) return;
+      setState(() {
+        if (savedLang != null && savedLang.isNotEmpty) {
+          _langPref = savedLang;
+        }
+      });
+      if (!onboardDone && mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _openOnboardingModal(markDoneOnFinish: true);
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _setLanguagePref(String code) async {
+    setState(() => _langPref = code);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('arogya_language_pref', code);
+    } catch (_) {}
+    try {
+      await widget.api.updatePreferences(languagePref: code);
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _ttsPlayToken++;
+    _pcmPlayer.stopNow();
+    _deviceTts.stop();
     _msgCtrl.dispose();
     _scrollCtrl.dispose();
-    _speakerPlayer.dispose();
     super.dispose();
   }
 
@@ -124,12 +167,22 @@ class _ChatScreenState extends State<ChatScreen> {
         final s = await widget.api.createSession();
         _currentSessionId = s['session_id'].toString();
       }
-      final res = await widget.api.sendTextMessage(sessionId: _currentSessionId!, text: text);
+      final res = await widget.api.sendTextMessage(
+        sessionId: _currentSessionId!,
+        text: text,
+        language: _langPref,
+      );
       final reply = res['reply_text']?.toString() ?? "I'm right here with you.";
       final newTitle = res['conversation_title']?.toString();
+      final respLang = res['language']?.toString();
+      final ttsMode = res['tts_mode']?.toString() ?? 'svara';
+      final ttsLang = (res['tts_lang'] ?? respLang ?? 'en').toString();
 
       if (mounted) {
         setState(() {
+          if (respLang != null && respLang.isNotEmpty) {
+            _detectedLang = respLang;
+          }
           if (_messages.isNotEmpty) _messages.last.text = reply;
           if (newTitle != null && newTitle.isNotEmpty && _currentSessionTitle == 'New Conversation') {
             _currentSessionTitle = newTitle;
@@ -141,7 +194,11 @@ class _ChatScreenState extends State<ChatScreen> {
       if (res['is_crisis'] == true && mounted) {
         _showHelplines();
       } else if (_speakerOn && reply.isNotEmpty) {
-        _playTtsReply(reply);
+        if (ttsMode == 'device' || (respLang != null && respLang != 'en')) {
+          _deviceTts.speak(reply, langCode: ttsLang);
+        } else {
+          _playTtsReply(reply);
+        }
       }
       await _loadSessions();
     } catch (e) {
@@ -154,12 +211,36 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _playTtsReply(String text) async {
+    final playToken = ++_ttsPlayToken;
+    await _pcmPlayer.stopNow();
+    if (!mounted || !_speakerOn || playToken != _ttsPlayToken) return;
     try {
       final voiceId = (widget.api.currentUser?['voice_id'] ?? 'en_female').toString();
-      final bytes = await widget.api.synthesizeWav(text, voiceId: voiceId);
-      if (bytes != null && bytes.isNotEmpty && mounted && _speakerOn) {
-        await _speakerPlayer.stop();
-        await _speakerPlayer.play(BytesSource(Uint8List.fromList(bytes)));
+      final gen = await _pcmPlayer.startStream();
+      var oddByteCarry = -1;
+      await for (final rawChunk in widget.api.streamTtsPcm(text, voiceId: voiceId)) {
+        if (!mounted || !_speakerOn || playToken != _ttsPlayToken) {
+          await _pcmPlayer.stopNow();
+          return;
+        }
+        Uint8List aligned = rawChunk;
+        if (oddByteCarry >= 0) {
+          final merged = Uint8List(rawChunk.length + 1);
+          merged[0] = oddByteCarry;
+          merged.setRange(1, merged.length, rawChunk);
+          oddByteCarry = -1;
+          aligned = merged;
+        }
+        if (aligned.length.isOdd) {
+          oddByteCarry = aligned[aligned.length - 1];
+          aligned = Uint8List.sublistView(aligned, 0, aligned.length - 1);
+        }
+        if (aligned.isNotEmpty) {
+          await _pcmPlayer.feed(aligned, gen: gen);
+        }
+      }
+      if (mounted && _speakerOn && playToken == _ttsPlayToken) {
+        await _pcmPlayer.finishStream(gen: gen);
       }
     } catch (_) {}
   }
@@ -169,10 +250,17 @@ class _ChatScreenState extends State<ChatScreen> {
       await _createNewSession();
     }
     if (!mounted || _currentSessionId == null) return;
-    await _speakerPlayer.stop();
+    _ttsPlayToken++;
+    await _pcmPlayer.stopNow();
+    await _deviceTts.stop();
+    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => LiveVoiceScreen(api: widget.api, sessionId: _currentSessionId!),
+        builder: (_) => LiveVoiceScreen(
+          api: widget.api,
+          sessionId: _currentSessionId!,
+          languagePref: _langPref,
+        ),
       ),
     );
     await _selectSession(_currentSessionId!, _currentSessionTitle);
@@ -425,27 +513,105 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _openGuardianPairCode() async {
     try {
       final res = await widget.api.generateGuardianPairCode();
-      if (!mounted) return;
-      showDialog<void>(
+      var consentOn = false;
+      String? savedMask;
+      try {
+        final cRes = await widget.api.fetchConsent();
+        final c = cRes['consent'] as Map?;
+        consentOn = c?['escalation_notify'] == true;
+        final m = c?['trusted_contact_email_masked']?.toString() ?? '';
+        if (m.isNotEmpty) savedMask = m;
+        // Enable urgent email alerts by default when first opening Link Guardian Code
+        // so the visible toggle starts ON while still letting the user opt out at any time.
+        if ((c?['consented_at']?.toString() ?? '').isEmpty) {
+          consentOn = true;
+          await widget.api.updateConsent(escalationNotify: true);
+        }
+      } catch (_) {}
+
+      final emailCtrl = TextEditingController();
+      if (!mounted) {
+        emailCtrl.dispose();
+        return;
+      }
+      await showDialog<void>(
         context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('One-Time Guardian Link Code'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text('Share this 6-digit code once inside the Arogya Guardian app:'),
-              const SizedBox(height: 16),
-              SelectableText(
-                res['code'].toString(),
-                style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w800, letterSpacing: 6),
+        builder: (ctx) => StatefulBuilder(
+          builder: (_, setSt) => AlertDialog(
+            title: const Text('One-Time Guardian Link Code'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Share this 6-digit code once inside the Arogya Guardian app:'),
+                  const SizedBox(height: 14),
+                  SelectableText(
+                    res['code'].toString(),
+                    style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w800, letterSpacing: 6),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text('Expires in 15 minutes · Works once.', style: TextStyle(fontSize: 12, color: Colors.white60)),
+                  const Divider(height: 22),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Allow Urgent Email Alerts', style: TextStyle(fontSize: 13.5)),
+                    subtitle: Text(
+                      savedMask != null
+                          ? 'Emails linked Guardian + $savedMask on high risk'
+                          : 'Emails your linked Guardian (from their Guardian Profile) on high risk',
+                      style: const TextStyle(fontSize: 11.5, color: Colors.white60),
+                    ),
+                    value: consentOn,
+                    onChanged: (v) async {
+                      setSt(() => consentOn = v);
+                      try {
+                        await widget.api.updateConsent(
+                          escalationNotify: v,
+                          trustedContactEmail: emailCtrl.text.trim(),
+                        );
+                      } catch (err) {
+                        setSt(() => consentOn = !v);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(err.toString().replaceFirst('Exception: ', ''))),
+                          );
+                        }
+                      }
+                    },
+                  ),
+                  TextField(
+                    controller: emailCtrl,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: InputDecoration(
+                      isDense: true,
+                      labelText: 'Optional Backup Email',
+                      hintText: savedMask ?? 'parent@gmail.com',
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              const Text('Expires in 15 minutes · Works once.', style: TextStyle(fontSize: 12, color: Colors.white60)),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () async {
+                  if (emailCtrl.text.trim().isNotEmpty || consentOn) {
+                    try {
+                      await widget.api.updateConsent(
+                        escalationNotify: consentOn,
+                        trustedContactEmail: emailCtrl.text.trim(),
+                      );
+                    } catch (_) {}
+                  }
+                  if (ctx.mounted) Navigator.pop(ctx);
+                },
+                child: const Text('Done'),
+              ),
             ],
           ),
-          actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Done'))],
         ),
       );
+      emailCtrl.dispose();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))));
@@ -453,18 +619,121 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Future<void> _openLanguagePicker() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(_s.t('language')),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: AppStrings.supportedCodes.map((code) {
+              return ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  _langPref == code ? Icons.radio_button_checked : Icons.radio_button_off,
+                ),
+                title: Text(AppStrings.languageLabel(code)),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await _setLanguagePref(code);
+                },
+              );
+            }).toList(),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openOnboardingModal({bool markDoneOnFinish = false}) async {
+    var step = 0;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: !markDoneOnFinish,
+      builder: (ctx) => StatefulBuilder(
+        builder: (_, setSt) {
+          final n = step + 1;
+          return AlertDialog(
+            title: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('${_s.t('app_name')} · $n / 4', style: const TextStyle(fontSize: 17)),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text(_s.t('skip')),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _s.t('onboard_${n}_t'),
+                    style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(_s.t('onboard_${n}_b'), style: const TextStyle(fontSize: 13.5)),
+                ],
+              ),
+            ),
+            actions: [
+              if (step > 0)
+                TextButton(
+                  onPressed: () => setSt(() => step--),
+                  child: Text(_s.t('back')),
+                ),
+              FilledButton(
+                onPressed: () {
+                  if (step < 3) {
+                    setSt(() => step++);
+                  } else {
+                    Navigator.pop(ctx);
+                  }
+                },
+                child: Text(step < 3 ? _s.t('next') : _s.t('start_talking')),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (markDoneOnFinish) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('arogya_user_onboard_done', true);
+      } catch (_) {}
+    }
+  }
+
   void _showHelplines() {
+    final s = _s;
+    final body = s.t('crisis_body');
     showDialog<void>(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('Confidential Support Helplines'),
-        content: const Text(
-          '24/7 confidential support numbers across India:\n\n'
-          '• Tele MANAS: 14416 / 1800-891-4416\n'
-          '• KIRAN Mental Health: 1800-599-0019\n'
-          '• Emergency: 112',
+        title: Text(s.t('crisis_title')),
+        content: SingleChildScrollView(
+          child: Text(
+            '$body\n\n• Tele-MANAS: 14416 / 1800-891-4416\n• KIRAN: 1800-599-0019\n• Emergency: 112',
+          ),
         ),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+        actions: [
+          TextButton.icon(
+            onPressed: () => _deviceTts.speak('${s.t('crisis_title')}. $body', langCode: s.langCode),
+            icon: const Icon(Icons.volume_up_outlined),
+            label: Text(s.t('read_aloud')),
+          ),
+          TextButton(
+            onPressed: () {
+              _deviceTts.stop();
+              Navigator.pop(context);
+            },
+            child: Text(s.t('ok_close')),
+          ),
+        ],
       ),
     );
   }
@@ -478,9 +747,13 @@ class _ChatScreenState extends State<ChatScreen> {
           child: Column(
             children: [
               ListTile(
-                title: const Text('Arogya', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-                subtitle: Text('Hi, $_displayName'),
-                trailing: IconButton(icon: const Icon(Icons.add_comment_outlined), onPressed: _createNewSession),
+                title: Text(_s.t('app_name'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+                subtitle: Text('${_s.t('hi_prefix')} $_displayName'),
+                trailing: IconButton(
+                  tooltip: _s.t('new_chat'),
+                  icon: const Icon(Icons.add_comment_outlined),
+                  onPressed: _createNewSession,
+                ),
               ),
               const Divider(height: 1),
               Expanded(
@@ -515,7 +788,7 @@ class _ChatScreenState extends State<ChatScreen> {
               const Divider(height: 1),
               ListTile(
                 leading: const Icon(Icons.logout),
-                title: const Text('Sign Out / Switch Profile'),
+                title: Text(_s.t('logout')),
                 onTap: () async {
                   await widget.api.logout();
                   widget.onSignedOut();
@@ -528,28 +801,47 @@ class _ChatScreenState extends State<ChatScreen> {
       appBar: AppBar(
         title: Text(_currentSessionTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          Semantics(
+            label: _s.t('language'),
+            button: true,
+            child: TextButton(
+              onPressed: _openLanguagePicker,
+              child: Text(
+                AppStrings.shortLanguageBadge(_langPref),
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
           IconButton(
             icon: Icon(_speakerOn ? Icons.volume_up : Icons.volume_off),
-            tooltip: 'Toggle spoken replies',
+            tooltip: _speakerOn ? _s.t('speaker_on') : _s.t('speaker_off'),
             onPressed: () {
               setState(() => _speakerOn = !_speakerOn);
-              if (!_speakerOn) _speakerPlayer.stop();
+              if (!_speakerOn) {
+                _ttsPlayToken++;
+                _pcmPlayer.stopNow();
+                _deviceTts.stop();
+              }
             },
           ),
           PopupMenuButton<String>(
             onSelected: (val) {
-              if (val == 'checkin') _openQuickCheckin();
+              if (val == 'lang') _openLanguagePicker();
+              else if (val == 'tutorial') _openOnboardingModal();
+              else if (val == 'checkin') _openQuickCheckin();
               else if (val == 'grounding') _openGroundingBreath();
               else if (val == 'voice') _openCompanionSettings();
               else if (val == 'pair') _openGuardianPairCode();
               else if (val == 'crisis') _showHelplines();
             },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'checkin', child: Text('Quick Mood Check-In')),
-              PopupMenuItem(value: 'grounding', child: Text('Guided Grounding Breath')),
-              PopupMenuItem(value: 'voice', child: Text('Voice & Companion Name')),
-              PopupMenuItem(value: 'pair', child: Text('Link Guardian (1-Time Code)')),
-              PopupMenuItem(value: 'crisis', child: Text('Emergency Helplines')),
+            itemBuilder: (_) => [
+              PopupMenuItem(value: 'lang', child: Text(_s.t('language'))),
+              PopupMenuItem(value: 'tutorial', child: Text(_s.t('tutorial'))),
+              PopupMenuItem(value: 'checkin', child: Text(_s.t('checkin'))),
+              PopupMenuItem(value: 'grounding', child: Text(_s.t('grounding'))),
+              PopupMenuItem(value: 'voice', child: Text(_s.t('companion_settings'))),
+              PopupMenuItem(value: 'pair', child: Text(_s.t('guardian_link'))),
+              PopupMenuItem(value: 'crisis', child: Text(_s.t('helplines'))),
             ],
           ),
         ],
@@ -559,17 +851,22 @@ class _ChatScreenState extends State<ChatScreen> {
           Expanded(
             child: _messages.isEmpty
                 ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(20),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           const Icon(Icons.favorite_outline, size: 42, color: Colors.white54),
                           const SizedBox(height: 12),
-                          Text('Hey $_displayName', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+                          Text(
+                            _s.langCode == 'en'
+                                ? 'Hey $_displayName'
+                                : '${_s.t('app_name')} · $_displayName',
+                            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                          ),
                           const SizedBox(height: 6),
                           Text(
-                            '$_companionName is right here. Type anything or start a live voice call.',
+                            '$_companionName — ${_s.t('welcome_sub')}',
                             textAlign: TextAlign.center,
                             style: const TextStyle(color: Colors.white60),
                           ),
@@ -580,12 +877,12 @@ class _ChatScreenState extends State<ChatScreen> {
                             alignment: WrapAlignment.center,
                             children: [
                               ActionChip(
-                                label: const Text('Start a random chat'),
-                                onPressed: () => _sendText('Nothing much going on today — start a fun random chat with me.'),
+                                label: Text(_s.t('starter_1')),
+                                onPressed: () => _sendText(_s.t('starter_1')),
                               ),
                               ActionChip(
-                                label: const Text('Let me vent about my day'),
-                                onPressed: () => _sendText('Something annoying happened today, let me tell you about it.'),
+                                label: Text(_s.t('starter_2')),
+                                onPressed: () => _sendText(_s.t('starter_2')),
                               ),
                             ],
                           ),
@@ -634,23 +931,32 @@ class _ChatScreenState extends State<ChatScreen> {
                     child: TextField(
                       controller: _msgCtrl,
                       onSubmitted: (_) => _sendText(),
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         isDense: true,
-                        hintText: 'Message your companion...',
-                        border: OutlineInputBorder(borderRadius: BorderRadius.all(Radius.circular(24))),
+                        hintText: _s.t('type_hint'),
+                        border: const OutlineInputBorder(borderRadius: BorderRadius.all(Radius.circular(24))),
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
-                  IconButton.filledTonal(
-                    onPressed: _sending ? null : () => _sendText(),
-                    icon: const Icon(Icons.arrow_upward),
+                  Semantics(
+                    label: _s.t('send_msg'),
+                    button: true,
+                    child: IconButton.filledTonal(
+                      tooltip: _s.t('send_msg'),
+                      onPressed: _sending ? null : () => _sendText(),
+                      icon: const Icon(Icons.arrow_upward),
+                    ),
                   ),
                   const SizedBox(width: 6),
-                  IconButton.filled(
-                    onPressed: _openLiveVoice,
-                    tooltip: 'Live Voice Call',
-                    icon: const Icon(Icons.graphic_eq_rounded),
+                  Semantics(
+                    label: _s.t('start_voice'),
+                    button: true,
+                    child: IconButton.filled(
+                      onPressed: _openLiveVoice,
+                      tooltip: _s.t('start_voice'),
+                      icon: const Icon(Icons.graphic_eq_rounded),
+                    ),
                   ),
                 ],
               ),

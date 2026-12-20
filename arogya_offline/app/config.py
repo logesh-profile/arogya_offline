@@ -3,10 +3,32 @@
 from dataclasses import dataclass
 from pathlib import Path
 import os
+import secrets
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
+
+_PLACEHOLDER_SECRETS = {
+    "",
+    "change_me_to_a_random_local_secret",
+    "arogya_offline_dev_secret_change_in_prod",
+}
+
+
+def _resolve_session_secret() -> str:
+    env_val = (os.getenv("SESSION_SECRET") or "").strip()
+    if env_val not in _PLACEHOLDER_SECRETS:
+        return env_val
+    secret_file = ROOT_DIR / "data" / ".session_secret"
+    secret_file.parent.mkdir(parents=True, exist_ok=True)
+    if secret_file.is_file():
+        saved = secret_file.read_text(encoding="utf-8").strip()
+        if len(saved) >= 32:
+            return saved
+    generated = secrets.token_urlsafe(48)
+    secret_file.write_text(generated, encoding="utf-8")
+    return generated
 
 
 @dataclass(frozen=True)
@@ -22,8 +44,11 @@ class Settings:
     host: str = "0.0.0.0" if os.getenv("AROGYA_LAN_MODE", "0") == "1" else os.getenv("APP_HOST", "127.0.0.1")
     port: int = int(os.getenv("APP_PORT", "8010"))
     offline_only: bool = os.getenv("AROGYA_OFFLINE_ONLY", "1") == "1"
-    session_secret: str = os.getenv("SESSION_SECRET", "arogya_offline_dev_secret_change_in_prod")
+    session_secret: str = _resolve_session_secret()
     max_local_users: int = max(1, min(20, int(os.getenv("MAX_LOCAL_USERS", "7"))))
+    database_url: str = os.getenv("DATABASE_URL", "")
+    rate_limit_auth: str = os.getenv("AROGYA_RATE_LIMIT_AUTH", "25/minute")
+    rate_limit_api: str = os.getenv("AROGYA_RATE_LIMIT_API", "90/minute")
 
     # LLM budget (GPU, n_ctx=2048 leaves >=850 MiB VRAM headroom alongside STT + TTS on 6 GB GPUs)
     llm_model_path: str = os.getenv("LLM_MODEL_PATH", str(ROOT_DIR / "models" / "qwen3-4b-q4_k_m.gguf"))
@@ -47,6 +72,22 @@ class Settings:
 
     # UI Performance cap
     visualizer_max_fps: int = int(os.getenv("VISUALIZER_MAX_FPS", "30"))
+
+    # Guardian alert noise control, optional blind Firebase wakeup push & free-tier SMTP escalation
+    guardian_alert_cooldown_minutes: int = max(1, int(os.getenv("GUARDIAN_ALERT_COOLDOWN_MINUTES", "30")))
+    firebase_service_account_json: str = os.getenv(
+        "FIREBASE_SERVICE_ACCOUNT_JSON",
+        str(ROOT_DIR / "firebase-service-account.json"),
+    )
+    smtp_host: str = os.getenv("SMTP_HOST", "")
+    smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user: str = os.getenv("SMTP_USER", "")
+    smtp_password: str = os.getenv("SMTP_PASS", "")
+    smtp_from: str = os.getenv("SMTP_FROM", "")
+    smtp_use_tls: bool = os.getenv("SMTP_USE_TLS", "1") == "1"
+    google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    groq_api_key: str = os.getenv("GROQ_API_KEY", "").strip()
+    groq_model: str = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 
 
 settings = Settings()

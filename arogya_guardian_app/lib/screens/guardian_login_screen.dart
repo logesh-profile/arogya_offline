@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/guardian_api.dart';
+import '../services/guardian_background_service.dart';
 
 class GuardianLoginScreen extends StatefulWidget {
   final GuardianApiClient api;
@@ -17,6 +18,8 @@ class GuardianLoginScreen extends StatefulWidget {
 
 class _GuardianLoginScreenState extends State<GuardianLoginScreen> {
   final _nameCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   late final TextEditingController _serverCtrl;
   bool _isSignup = false;
@@ -36,6 +39,8 @@ class _GuardianLoginScreenState extends State<GuardianLoginScreen> {
   @override
   void dispose() {
     _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    _emailCtrl.dispose();
     _passCtrl.dispose();
     _serverCtrl.dispose();
     super.dispose();
@@ -63,9 +68,17 @@ class _GuardianLoginScreenState extends State<GuardianLoginScreen> {
 
   Future<void> _submit() async {
     final name = _nameCtrl.text.trim();
+    final phone = _phoneCtrl.text.trim();
+    final email = _emailCtrl.text.trim();
     final pass = _passCtrl.text;
-    if (name.isEmpty) {
-      setState(() => _errorMsg = 'Please enter your Guardian name.');
+
+    if (_isSignup) {
+      if (phone.isEmpty && name.isEmpty) {
+        setState(() => _errorMsg = 'Please enter your Phone Number (or Guardian Name).');
+        return;
+      }
+    } else if (name.isEmpty && _selectedGuardianId == null) {
+      setState(() => _errorMsg = 'Please enter your Phone Number or Guardian Name.');
       return;
     }
 
@@ -77,10 +90,16 @@ class _GuardianLoginScreenState extends State<GuardianLoginScreen> {
     try {
       await widget.api.saveServerUrl(_serverCtrl.text);
       if (_isSignup) {
-        await widget.api.signup(name: name, password: pass);
+        await widget.api.signup(
+          name: name,
+          phone: phone,
+          email: email,
+          password: pass,
+        );
       } else {
         await widget.api.login(name: name, password: pass, guardianId: _selectedGuardianId);
       }
+      await GuardianBackgroundService.syncPushToken(widget.api);
       if (mounted) widget.onAuthenticated();
     } catch (e) {
       if (mounted) {
@@ -203,26 +222,71 @@ class _GuardianLoginScreenState extends State<GuardianLoginScreen> {
                         );
                       }).toList(),
                     ),
+                  ] else if (!_isSignup && widget.api.profilesHiddenForPrivacy) ...[
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Private remote access: enter your Guardian Name & PIN.',
+                      style: TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
                   ],
                   const SizedBox(height: 18),
-                  TextField(
-                    controller: _nameCtrl,
-                    onChanged: (_) => _selectedGuardianId = null,
-                    decoration: const InputDecoration(
-                      labelText: 'Guardian Name (e.g. Mom, Dad)',
-                      border: OutlineInputBorder(),
+                  if (_isSignup) ...[
+                    TextField(
+                      controller: _phoneCtrl,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(
+                        labelText: 'Phone Number',
+                        hintText: 'e.g. +91 9876543210 (changeable anytime)',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _nameCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Guardian Name (e.g. Mom, Dad)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _emailCtrl,
+                      keyboardType: TextInputType.emailAddress,
+                      decoration: const InputDecoration(
+                        labelText: 'Alert Email (optional)',
+                        hintText: 'e.g. guardian@gmail.com (for email alerts)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ] else ...[
+                    TextField(
+                      controller: _nameCtrl,
+                      onChanged: (_) => _selectedGuardianId = null,
+                      decoration: const InputDecoration(
+                        labelText: 'Phone Number or Guardian Name',
+                        hintText: 'Enter your phone number or name',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   TextField(
                     controller: _passCtrl,
                     obscureText: true,
                     onSubmitted: (_) => _submit(),
-                    decoration: const InputDecoration(
-                      labelText: 'Password / PIN',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: _isSignup ? 'Password / PIN (optional)' : 'Password / PIN',
+                      border: const OutlineInputBorder(),
                     ),
                   ),
+                  if (_isSignup) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      'No OTP needed — you can change your phone number or alert email anytime in Guardian Profile.',
+                      style: TextStyle(fontSize: 11.5, color: Colors.white60),
+                    ),
+                  ],
                   if (_errorMsg != null) ...[
                     const SizedBox(height: 10),
                     Text(_errorMsg!, style: const TextStyle(color: Colors.redAccent, fontSize: 13)),

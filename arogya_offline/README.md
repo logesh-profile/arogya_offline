@@ -1,78 +1,116 @@
-# Arogya — Local AI Server + User & Guardian Mobile Architecture
+# Arogya — Private AI Companion & Care System (R2–R5 & NFR)
 
-Arogya runs all neural AI models and private per-user SQLite/vector databases locally on your laptop/desktop server (`c:\chatbot\arogya_offline`), paired with two separate Flutter mobile apps:
+Arogya runs neural AI models and isolated per-user encrypted storage locally on your laptop/desktop server (`c:\chatbot\arogya_offline`), paired with two separate Flutter mobile apps:
 
-1. **`Arogya Companion` (`c:\chatbot\arogya_user_app`):** For the user (at home on Wi-Fi or mobile internet). Pure companion experience — text chat, full-duplex live voice calls, Quick Mood Check-Ins, Guided Grounding Breath, and 1-time Guardian pairing code — with **zero** clinical wellness scorecards shown to the user.
-2. **`Arogya Guardian` (`c:\chatbot\arogya_guardian_app`):** For the trusted guardian (anywhere outside on 4G/5G or Wi-Fi). Displays real-time wellness trends, live distress/crisis alerts, vocal pacing cues, 7 grounded symptom dimensions, `"Because of What"` session logs, and **exact verbatim words used** (`Why`), while keeping raw chat message endpoints strictly blocked (`403`).
-3. **Laptop Activity Monitor (`/monitor`):** Real-time WebSocket dashboard on the laptop showing connected User/Guardian mobile clients, sync events, and alerts pushed from the server.
-
----
-
-## Architecture Overview
-
-- **GPU / CPU Local Server (`c:\chatbot\arogya_offline`):**
-  - **LLM:** `Qwen3-4B (Q4_K_M GGUF)` via `llama-cpp-python` (`n_ctx=2048`)
-  - **VAD + STT:** Silero VAD + Faster-Whisper `small` (`INT8` on CPU)
-  - **Neural Voice (v1 Indian English):** `Svara-TTS v1 (Q3_K_M GGUF)` + `SNAC 24 kHz`
-  - **Semantic Memory & Storage:** `all-MiniLM-L6-v2` quantized ONNX + `sqlite-vec` isolated per user (`data/user_vaults/<user_id>.db`, Argon2id PIN/password + `.arogya` portable encrypted backups)
-  - **Hardware Reality Check:** Running `Qwen3-4B` + `Svara-TTS` requires a CUDA GPU (or an always-on Mini-GPU/Jetson host on power/UPS in future deployments). A battery-powered Raspberry Pi CPU is too slow for real-time Svara voice generation.
+1. **`Arogya Companion` (`c:\chatbot\arogya_user_app`):** Text chat, full-duplex 16 kHz Voice-to-Voice calls with Silero VAD interruption handling, Quick Mood Check-Ins, Guided Grounding Breath, English / Telugu / Tamil / Hindi support with replayable 4-step onboarding, and 1-time Guardian pairing code. Analytics scorecards stay strictly hidden from the user.
+2. **`Arogya Guardian` (`c:\chatbot\arogya_guardian_app`):** Phone-number + PIN authentication (no OTP check; editable Phone Number and Alert Email anytime in Guardian Profile), remote connectivity over Cloudflare Tunnel (`4G/5G` or external Wi-Fi), live PHQ-9/GAD-7 risk screening, vocal pacing cues, 7 grounded symptom dimensions, `"Because of What"` session logs, verbatim user quotes, and spoken alert summaries in 4 languages. Raw chat history endpoints stay strictly blocked (`403`).
+3. **Clinician / Admin Portal (`/clinician`) & Live Monitor (`/monitor`):** Role-protected escalation queue (`counsellor` / `admin`), security `audit_logs`, and real-time WebSocket activity feed.
 
 ---
 
-## Project Layout
+## Core Architecture & Features (R2–R5)
 
-- `c:\chatbot\arogya_offline\` — FastAPI laptop AI server, SQLite vaults, self-hosted laptop UI (`/`, `/login`, `/analytics`, `/monitor`), and Phases 1–6 verification suite (`tests/`).
-- `c:\chatbot\arogya_user_app\` — Flutter Android/iOS Companion App (minimized release APK: `build\app\outputs\flutter-apk\app-arm64-v8a-release.apk`, ~18 MB).
-- `c:\chatbot\arogya_guardian_app\` — Flutter Android/iOS Guardian App (minimized release APK: `build\app\outputs\flutter-apk\app-arm64-v8a-release.apk`, ~18 MB).
+* **R2 — Validated Distress Screening (`app/companion/screening.py`, `acoustics.py`):**
+  * Natural conversational PHQ-9 (9 items) and GAD-7 (7 items) scoring.
+  * Multimodal `scikit-learn` (`TfidfVectorizer` + `StandardScaler` + `LogisticRegression`) combining acoustic features (pitch variance, RMS energy, pause density, speech rate) and text sentiment into `low` / `moderate` / `high` risk with explicit reasons.
+  * Verified `>= 80%` accuracy on the 48-sample benchmark (`scripts/evaluate_r2_screening.py`).
+* **R3 — Safe Escalation & Helpline Integration (`app/companion/escalation_notifier.py`):**
+  * Immediate crisis safeguard sharing **Tele-MANAS (`14416`)**, **KIRAN (`1800-599-0019`)**, and **112**.
+  * Consent-gated (`consent_records`) escalation logging (`escalation_events`) and free **Gmail SMTP** alert delivery directly to the Guardian's Profile Alert Email (`escalation_notifier.py`).
+  * Clinician/Counsellor dashboard (`/clinician`) lists flagged sessions with review status (`open`, `reviewing`, `resolved`, `referred`).
+* **R4 — RBAC, Rate Limiting & Privacy (`app/api/dependencies.py`, `rate_limiter.py`, `auth/security.py`):**
+  * JWT/session RBAC enforcing `user`, `guardian`, `counsellor`, and `admin` roles (`403` on unauthorized access).
+  * Endpoint rate limiting returning `429` (`slowapi`).
+  * Argon2id password hashing, secrets strictly in `.env`, sensitive fields stripped from API outputs, audio processed in memory and deleted by default unless explicit `store_audio` consent is enabled, and immutable `audit_logs`.
+* **R5 — Telugu, Tamil, Hindi & Accessible Companion (`static/i18n.js`, `app_strings.dart`, `guardian_strings.dart`):**
+  * Full `auto` / `en` / `te` / `ta` / `hi` switching across Web & Flutter apps.
+  * Spoken output via Svara-TTS (`en-IN` on GPU) and Android/Web TTS (`te-IN`, `ta-IN`, `hi-IN`).
+  * Responsive `360 px` mobile UI, replayable 4-step onboarding, Android `48dp` tap-target + semantic labeling verification, and Web Lighthouse Accessibility scores `>= 90` (`/login`: 100, `/`: 96, `/clinician`: 95).
 
 ---
 
-## Running & Connecting Both Mobile Apps
+## One-Command Setup & Run (NFR)
 
-### 1. Start the Laptop AI Server (Home Network + Tunnel Ready)
-Set Windows power options to **"Never sleep when plugged in"**, then run:
+### Option A — Windows PowerShell One-Command Launcher (Recommended for Local GPU)
+Creates `.env` from `.env.example` if missing, optionally runs `cloudflared` tunnel for 4G/5G remote access, and starts the FastAPI server on port `8010`:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File c:\chatbot\arogya_offline\scripts\start_mobile_server.ps1
+powershell -ExecutionPolicy Bypass -File c:\chatbot\arogya_offline\start.ps1
 ```
-- Local Laptop Chat UI: `http://127.0.0.1:8010`
-- Laptop Live Communication Monitor: `http://127.0.0.1:8010/monitor`
 
-### 2. Connect From Outside Home Wi-Fi (Cloudflare Tunnel)
-To reach your laptop securely from **anywhere on 4G/5G or external Wi-Fi** without opening home router ports:
-1. Install Cloudflare Tunnel once:
-   ```powershell
-   winget install Cloudflare.cloudflared
-   ```
-2. Run a tunnel pointing to port `8010` (or bind a permanent Cloudflare domain for production so the URL never rotates):
-   ```powershell
-   cloudflared tunnel --url http://127.0.0.1:8010
-   ```
-3. Paste the `https://...` URL (or your home Wi-Fi `http://<laptop-ip>:8010` when testing on the same Wi-Fi) into the **Server URL** icon (`⇄`) on both the **Arogya Companion** and **Arogya Guardian** login screens.
+* Local Web Chat UI: `http://127.0.0.1:8010`
+* Counsellor & Admin Portal: `http://127.0.0.1:8010/clinician`
+* Laptop Live Activity Monitor: `http://127.0.0.1:8010/monitor`
+* Run automated test suite + `>= 60%` coverage check via one command:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File c:\chatbot\arogya_offline\start.ps1 -RunTests
+  ```
 
-### 3. One-Time Pairing Flow
-1. On **Arogya Companion** (User App): Sign Up / Sign In -> open top-right menu (`⋮`) -> **Link Guardian (1-Time Code)** -> note the 6-digit single-use code.
-2. On **Arogya Guardian** (Guardian App): Create Guardian Account / Sign In -> enter the 6-digit code once -> live analysis, alerts, `"Because of What"` rationale, and verbatim quotes immediately stream into the dashboard.
+### Option B — Docker Compose (Clean Machine Setup)
+```bash
+cp .env.example .env
+docker compose up --build
+```
+*(Mounts `./data`, `./models`, and `.env` and verifies container health via `/api/health`.)*
+
+### Connecting Mobile Apps Anywhere Outside Home Wi-Fi (Cloudflare Tunnel)
+`tools/cloudflared.exe` is included cleanly (or start via `start_remote_tunnel.ps1`). When started, copy the `https://....trycloudflare.com` URL into the server field (`⇄`) on **Arogya Guardian** (and **Arogya Companion** if outside home Wi-Fi; inside home Wi-Fi you can also use `http://<laptop-ip>:8010`).
 
 ---
 
-## Verification Commands
+## Environment Variables (`.env`)
 
-### Backend & Full-Stack Automated Suite (Phases 1–6)
-*(Stop any running `run.py` server first so full GPU VRAM is available for Phases 2–4 tests.)*
+| Variable | Default / Example | Purpose |
+| :--- | :--- | :--- |
+| `AROGYA_OFFLINE_ONLY` | `1` | Offline-first default (`1` keeps English fully local) |
+| `AROGYA_LAN_MODE` | `1` | Binds `0.0.0.0` and hides public username lists on remote access |
+| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8010` | Local server bind host and port |
+| `SESSION_SECRET` | *(auto-generated)* | HMAC & JWT signing key (persisted in `data/.session_secret` if blank) |
+| `MAX_LOCAL_USERS` | `7` | Local prototype user vault limit (max `20`) |
+| `AROGYA_RATE_LIMIT_AUTH` | `25/minute` | Auth endpoint `slowapi` rate cap (`429` when exceeded) |
+| `AROGYA_RATE_LIMIT_API` | `90/minute` | Chat/voice/clinician API `slowapi` rate cap (`429` when exceeded) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USE_TLS` | `smtp.gmail.com` / `587` / `1` | Free Gmail SMTP server settings for Guardian escalation emails |
+| `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | Gmail + 16-char App Password | Sender credentials (never committed to git) |
+| `GROQ_API_KEY` / `GROQ_MODEL` | *(optional)* | Optional online translation/fluency boost for `te`/`ta`/`hi` |
+| `GOOGLE_CLIENT_ID` | *(optional)* | Optional Google OAuth verification config |
+| `DATABASE_URL` | *(empty -> SQLite)* | Optional PostgreSQL DSN override |
+| `LLM_MODEL_PATH` / `LLM_N_CTX` | `models/qwen3-4b-q4_k_m.gguf` / `2048` | Local GGUF chat model & context budget |
+| `WHISPER_MODEL_SIZE` / `WHISPER_DEVICE` | `small` / `cpu` | Faster-Whisper INT8 speech recognition |
+| `TTS_MODEL_PATH` / `TTS_SNAC_PATH` | `models/svara-tts-v1.Q3_K_M.gguf` | Local Svara-TTS + 24 kHz SNAC neural voice |
+| `GUARDIAN_ALERT_COOLDOWN_MINUTES` | `30` | Cooldown window for non-crisis `"attention"` alerts |
+
+---
+
+## Automated Tests, Coverage (`>= 60%`) & Performance Benchmarks (NFR)
+
+> Stop any running `run.py` process before running GPU tests (`test_phase2`–`test_phase4`) so VRAM is free.
+
+### 1. Full Backend Test Suite + Coverage (`>= 60%`) — One Command
 ```powershell
 cd c:\chatbot\arogya_offline
-c:\chatbot\venv\Scripts\python.exe -m pytest tests -v --tb=short
+c:\chatbot\venv\Scripts\python.exe -m pytest --cov=app --cov-report=term-missing --cov-fail-under=60 -v --tb=short
 ```
 
-### Flutter User App Tests & Minimized Android APK Build
+### 2. R2 Screening Accuracy Benchmark (`>= 80%` on 48 Samples)
+```powershell
+cd c:\chatbot\arogya_offline
+c:\chatbot\venv\Scripts\python.exe scripts\evaluate_r2_screening.py
+```
+
+### 3. NFR Performance & 20 Concurrent Sessions Script (`< 1.5s p95`)
+```powershell
+cd c:\chatbot\arogya_offline
+c:\chatbot\venv\Scripts\python.exe scripts\benchmark_nfr.py --concurrency 20
+# Optional live-server probe (includes real local Whisper + Qwen3 inference):
+c:\chatbot\venv\Scripts\python.exe scripts\benchmark_nfr.py --concurrency 20 --url http://127.0.0.1:8010
+```
+
+### 4. Flutter App Tests & Minimized Android Split APKs
 ```powershell
 cd c:\chatbot\arogya_user_app
 flutter test
 flutter build apk --release --split-per-abi
-```
 
-### Flutter Guardian App Tests & Minimized Android APK Build
-```powershell
 cd c:\chatbot\arogya_guardian_app
 flutter test
 flutter build apk --release --split-per-abi

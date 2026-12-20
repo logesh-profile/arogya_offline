@@ -60,6 +60,84 @@ function apiFetch(url, options = {}) {
     return fetch(url, options);
 }
 
+function getActiveLanguagePref() {
+    if (currentUser && currentUser.language_pref) {
+        return currentUser.language_pref;
+    }
+    return localStorage.getItem("arogya_language_pref") || "auto";
+}
+
+function getEffectiveUiLang() {
+    return window.ArogyaI18n ? window.ArogyaI18n.getUiLang(getActiveLanguagePref()) : "en";
+}
+
+async function saveLanguagePreference(pref) {
+    const clean = ["auto", "en", "te", "ta", "hi"].includes(pref) ? pref : "auto";
+    localStorage.setItem("arogya_language_pref", clean);
+    if (currentUser) currentUser.language_pref = clean;
+    const hdr = document.getElementById("langSelectHeader");
+    if (hdr) hdr.value = clean;
+    window.ArogyaI18n?.applyTranslations(clean);
+    await apiFetch("/api/auth/preferences", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ language_pref: clean }),
+    }).catch(() => null);
+    if (voiceWebSocket && voiceWebSocket.readyState === WebSocket.OPEN) {
+        voiceWebSocket.send(JSON.stringify({ type: "config", language_pref: clean }));
+    }
+}
+
+function speakCrisisAloud() {
+    const pref = getActiveLanguagePref();
+    const uiLang = getEffectiveUiLang();
+    const title = window.ArogyaI18n ? window.ArogyaI18n.t("crisis_title", pref) : "You are not alone.";
+    const body = window.ArogyaI18n ? window.ArogyaI18n.t("crisis_body", pref) : "Call Tele-MANAS at 14416.";
+    window.ArogyaI18n?.speakWithDeviceTts(`${title}. ${body}`, uiLang);
+}
+
+let onboardingStepIdx = 0;
+
+function renderOnboardingStep() {
+    const pref = getActiveLanguagePref();
+    const i = onboardingStepIdx;
+    const n = i + 1;
+    const counter = document.getElementById("onboardStepCounter");
+    const heading = document.getElementById("onboardStepHeading");
+    const body = document.getElementById("onboardStepBody");
+    const backBtn = document.getElementById("onboardBackBtn");
+    const nextBtn = document.getElementById("onboardNextBtn");
+    const dots = document.getElementById("onboardDots");
+    if (counter) counter.textContent = `${n} / 4`;
+    if (heading) heading.textContent = window.ArogyaI18n ? window.ArogyaI18n.t(`onboard_step_${n}_title`, pref) : `Step ${n}`;
+    if (body) body.textContent = window.ArogyaI18n ? window.ArogyaI18n.t(`onboard_step_${n}_body`, pref) : "";
+    if (backBtn) backBtn.style.visibility = i === 0 ? "hidden" : "visible";
+    if (nextBtn) {
+        nextBtn.textContent = window.ArogyaI18n
+            ? window.ArogyaI18n.t(i >= 3 ? "onboard_done" : "onboard_next", pref)
+            : (i >= 3 ? "Start Talking" : "Next");
+    }
+    if (dots) {
+        dots.innerHTML = "";
+        for (let k = 0; k < 4; k++) {
+            const dot = document.createElement("span");
+            dot.style.cssText = `width:8px; height:8px; border-radius:50%; background:${k === i ? "var(--text-primary)" : "var(--border-hover)"}; display:inline-block;`;
+            dots.appendChild(dot);
+        }
+    }
+}
+
+function openOnboardingModal(startIdx = 0) {
+    onboardingStepIdx = Math.max(0, Math.min(3, startIdx));
+    renderOnboardingStep();
+    document.getElementById("onboardingModal")?.classList.remove("hidden");
+}
+
+function closeOnboardingModal(markDone = true) {
+    if (markDone) localStorage.setItem("arogya_onboard_done", "1");
+    document.getElementById("onboardingModal")?.classList.add("hidden");
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
     registerOfflineServiceWorker();
     initTheme();
@@ -68,6 +146,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     await loadCurrentUser();
     await loadSessions();
     startRibbonVisualizer();
+    if (localStorage.getItem("arogya_onboard_done") !== "1") {
+        openOnboardingModal(0);
+    }
 });
 
 function registerOfflineServiceWorker() {
@@ -147,6 +228,17 @@ async function loadCurrentUser() {
         if (compLabel) compLabel.textContent = `Companion: ${effectiveComp}`;
         if (voiceLabel) voiceLabel.textContent = `Voice: ${effectiveVoiceLabel}`;
         if (menuVoiceLabel) menuVoiceLabel.textContent = `Voice: ${effectiveVoiceLabel}`;
+
+        const langPref = (currentUser && currentUser.language_pref) || localStorage.getItem("arogya_language_pref") || "auto";
+        localStorage.setItem("arogya_language_pref", langPref);
+        const hdrLang = document.getElementById("langSelectHeader");
+        if (hdrLang) hdrLang.value = langPref;
+        window.ArogyaI18n?.applyTranslations(langPref);
+        if (greeting && window.ArogyaI18n) {
+            greeting.textContent = isAuth
+                ? `${window.ArogyaI18n.t("welcome_back_prefix", langPref)} ${displayName}`
+                : `${window.ArogyaI18n.t("welcome_to_prefix", langPref)} ${effectiveComp}`;
+        }
     } catch (err) {
         console.warn("[!] Auth status load notice:", err);
     }
@@ -411,11 +503,21 @@ async function submitTextChat() {
         const res = await apiFetch("/api/chat/text", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ session_id: currentSessionId, text }),
+            body: JSON.stringify({
+                session_id: currentSessionId,
+                text,
+                language: getActiveLanguagePref(),
+            }),
         });
         const data = await res.json();
         if (pendingEl) {
             pendingEl.textContent = data.reply_text || "I'm right here with you.";
+        }
+        if (data.language) {
+            localStorage.setItem("arogya_detected_lang", data.language);
+            if (getActiveLanguagePref() === "auto") {
+                window.ArogyaI18n?.applyTranslations("auto");
+            }
         }
         updateInsightsPanel(data.overall_wellness, data.dominant_state, data.evidence);
         await refreshInsightsUI(currentSessionId);
@@ -429,7 +531,11 @@ async function submitTextChat() {
             document.getElementById("crisisModal")?.classList.remove("hidden");
         }
         if (isSpeakerEnabled && data.reply_text) {
-            playStreamingTTS(data.reply_text, data.dominant_state || "");
+            if (data.tts_mode === "device" || (data.language && data.language !== "en")) {
+                window.ArogyaI18n?.speakWithDeviceTts(data.reply_text, data.tts_lang || data.language);
+            } else {
+                playStreamingTTS(data.reply_text, data.dominant_state || "");
+            }
         }
     } catch (_) {
         if (pendingEl) pendingEl.textContent = "I had trouble responding just now — try sending that again.";
@@ -593,7 +699,50 @@ function initNavigationAndModals() {
         closeMenuDropdown();
     });
     document.getElementById("closeCrisisBtn")?.addEventListener("click", () => {
+        window.ArogyaI18n?.stopDeviceTts();
         document.getElementById("crisisModal")?.classList.add("hidden");
+    });
+    document.getElementById("speakCrisisBtn")?.addEventListener("click", speakCrisisAloud);
+
+    // R5 Language Switcher & Replayable Onboarding Modal
+    const hdrLangSel = document.getElementById("langSelectHeader");
+    if (hdrLangSel) {
+        hdrLangSel.value = getActiveLanguagePref();
+        hdrLangSel.addEventListener("change", () => saveLanguagePreference(hdrLangSel.value));
+    }
+    document.getElementById("menuLanguageBtn")?.addEventListener("click", () => {
+        const cur = getActiveLanguagePref();
+        const radio = document.querySelector(`input[name="arogyaLangPref"][value="${cur}"]`);
+        if (radio) radio.checked = true;
+        document.getElementById("languageModal")?.classList.remove("hidden");
+        closeMenuDropdown();
+    });
+    document.getElementById("closeLanguageModalBtn")?.addEventListener("click", () => {
+        document.getElementById("languageModal")?.classList.add("hidden");
+    });
+    document.getElementById("confirmLanguageBtn")?.addEventListener("click", async () => {
+        const chosen = document.querySelector('input[name="arogyaLangPref"]:checked')?.value || "auto";
+        await saveLanguagePreference(chosen);
+        document.getElementById("languageModal")?.classList.add("hidden");
+    });
+    document.getElementById("menuOnboardingBtn")?.addEventListener("click", () => {
+        closeMenuDropdown();
+        openOnboardingModal(0);
+    });
+    document.getElementById("onboardSkipBtn")?.addEventListener("click", () => closeOnboardingModal(true));
+    document.getElementById("onboardBackBtn")?.addEventListener("click", () => {
+        if (onboardingStepIdx > 0) {
+            onboardingStepIdx -= 1;
+            renderOnboardingStep();
+        }
+    });
+    document.getElementById("onboardNextBtn")?.addEventListener("click", () => {
+        if (onboardingStepIdx < 3) {
+            onboardingStepIdx += 1;
+            renderOnboardingStep();
+        } else {
+            closeOnboardingModal(true);
+        }
     });
 
     // Grounding Breathing Overlay
@@ -1025,10 +1174,20 @@ async function uploadVoiceBlob(blob) {
         }
         updateInsightsPanel(data.overall_wellness, data.dominant_state, data.evidence);
         await refreshInsightsUI(currentSessionId);
+        if (data.language) {
+            localStorage.setItem("arogya_detected_lang", data.language);
+            if (getActiveLanguagePref() === "auto") {
+                window.ArogyaI18n?.applyTranslations("auto");
+            }
+        }
         if (data.is_crisis) document.getElementById("crisisModal")?.classList.remove("hidden");
         if (cap) cap.textContent = "Ready";
         if (isSpeakerEnabled && data.reply_text) {
-            playStreamingTTS(data.reply_text, data.dominant_state || "");
+            if (data.tts_mode === "device" || (data.language && data.language !== "en")) {
+                window.ArogyaI18n?.speakWithDeviceTts(data.reply_text, data.tts_lang || data.language);
+            } else {
+                playStreamingTTS(data.reply_text, data.dominant_state || "");
+            }
         }
         await loadSessions();
     } catch (_) {
@@ -1114,6 +1273,7 @@ async function enterLiveVoiceMode() {
                 session_id: currentSessionId,
                 voice_id: currentUser.voice_id || "en_female",
                 companion_name: currentUser.companion_name || "Arogya",
+                language_pref: getActiveLanguagePref(),
             }));
         }
         if (modalState) modalState.textContent = "Listening to you...";
@@ -1218,6 +1378,7 @@ function stopAllPlayback(rejectUpToTurn = null) {
         try { src.stop(0); } catch (_) {}
         try { src.disconnect(); } catch (_) {}
     }
+    window.ArogyaI18n?.stopDeviceTts();
     sendPlaybackState(false);
 }
 
@@ -1490,10 +1651,26 @@ function handleLiveWsMessage(msg) {
         pendingVoiceTextTurnId = null;
         pendingVoiceTextBuf = "";
         liveAudioStartedTurnId = null;
-        const stillPlaying = activePlaybackSources.length > 0 || jitterQueue.length > 0;
-        if (modalState && !stillPlaying) modalState.textContent = "Listening to you...";
-        if (!stillPlaying) {
-            sendPlaybackState(false);
+        if (msg.language) {
+            localStorage.setItem("arogya_detected_lang", msg.language);
+            if (getActiveLanguagePref() === "auto") {
+                window.ArogyaI18n?.applyTranslations("auto");
+            }
+        }
+        const useDeviceTts = msg.tts_mode === "device" || (msg.language && msg.language !== "en");
+        if (useDeviceTts && msg.full_text && isSpeakerEnabled) {
+            sendPlaybackState(true);
+            if (modalState) modalState.textContent = window.ArogyaI18n?.t("voice_speaking", getActiveLanguagePref()) || "Speaking...";
+            window.ArogyaI18n?.speakWithDeviceTts(msg.full_text, msg.tts_lang || msg.language, () => {
+                sendPlaybackState(false);
+                if (modalState) modalState.textContent = window.ArogyaI18n?.t("voice_listening", getActiveLanguagePref()) || "Listening to you...";
+            });
+        } else {
+            const stillPlaying = activePlaybackSources.length > 0 || jitterQueue.length > 0;
+            if (modalState && !stillPlaying) modalState.textContent = window.ArogyaI18n?.t("voice_listening", getActiveLanguagePref()) || "Listening to you...";
+            if (!stillPlaying) {
+                sendPlaybackState(false);
+            }
         }
         if (msg.overall_wellness !== undefined) {
             updateInsightsPanel(msg.overall_wellness, msg.dominant_state, msg.evidence);
@@ -1525,7 +1702,7 @@ async function sendInlineModalText() {
             voiceStream.scrollTop = voiceStream.scrollHeight;
         }
         appendChatBubble("user", txt);
-        voiceWebSocket.send(JSON.stringify({ type: "text_turn", text: txt }));
+        voiceWebSocket.send(JSON.stringify({ type: "text_turn", text: txt, language: getActiveLanguagePref() }));
         return;
     }
 
@@ -1607,3 +1784,58 @@ function startRibbonVisualizer() {
     window._renderRibbonFrame = render;
     render(performance.now());
 }
+
+document.addEventListener("DOMContentLoaded", () => {
+    const consentModal = document.getElementById("consentModal");
+    const statusEl = document.getElementById("consentStatusMsg");
+    const storeAudioEl = document.getElementById("consentStoreAudioChk");
+    const escEl = document.getElementById("consentEscalationChk");
+    const nameEl = document.getElementById("trustedContactNameInput");
+    const emailEl = document.getElementById("trustedContactEmailInput");
+
+    document.getElementById("menuConsentBtn")?.addEventListener("click", async () => {
+        document.getElementById("headerDropdownMenu")?.classList.add("hidden");
+        consentModal?.classList.remove("hidden");
+        if (statusEl) statusEl.classList.add("hidden");
+        try {
+            const res = await fetch("/api/auth/consent", { credentials: "same-origin" });
+            if (res.ok) {
+                const { consent } = await res.json();
+                if (storeAudioEl) storeAudioEl.checked = Boolean(consent?.store_audio);
+                if (escEl) escEl.checked = Boolean(consent?.escalation_notify);
+                if (nameEl) nameEl.value = consent?.trusted_contact_name || "";
+                if (emailEl && consent?.trusted_contact_email_masked) {
+                    emailEl.placeholder = `Saved: ${consent.trusted_contact_email_masked}`;
+                }
+            }
+        } catch (_) {}
+    });
+
+    document.getElementById("closeConsentModalBtn")?.addEventListener("click", () => {
+        consentModal?.classList.add("hidden");
+    });
+
+    document.getElementById("saveConsentBtn")?.addEventListener("click", async () => {
+        const payload = {
+            store_audio: Boolean(storeAudioEl?.checked),
+            escalation_notify: Boolean(escEl?.checked),
+            trusted_contact_name: (nameEl?.value || "").trim(),
+        };
+        const rawEmail = (emailEl?.value || "").trim();
+        if (rawEmail) payload.trusted_contact_email = rawEmail;
+
+        const res = await fetch("/api/auth/consent", {
+            method: "PUT",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (statusEl) {
+            statusEl.classList.remove("hidden");
+            statusEl.textContent = res.ok
+                ? "Consent settings saved cleanly."
+                : (data.detail || "Sign in with a local account first.");
+        }
+    });
+});

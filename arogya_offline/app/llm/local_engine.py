@@ -10,8 +10,36 @@ import threading
 import time
 from typing import Any, Dict, Generator, List, Optional
 
+import httpx
+
 from app.config import settings
 from app.utils_cuda import ensure_cuda_dlls_loaded
+
+
+def _trim_messages_to_budget(messages: List[Dict[str, str]], max_tokens_approx: int = 1550) -> List[Dict[str, str]]:
+    """Trim oldest middle turns so multi-turn Telugu/Tamil/Hindi UTF-8 history never exceeds Qwen3 n_ctx=2048."""
+    if not messages or len(messages) <= 2:
+        return messages
+
+    def _est_tokens(txt: str) -> int:
+        # Indic scripts use ~1-2 BPE tokens per character; English uses ~1 token per ~3.5 chars
+        non_ascii = sum(1 for c in txt if ord(c) > 127)
+        ascii_n = len(txt) - non_ascii
+        return int(non_ascii * 1.4 + ascii_n / 3.2) + 8
+
+    sys_msg = messages[0]
+    curr_msg = messages[-1]
+    budget = max(200, max_tokens_approx - _est_tokens(sys_msg.get("content", "")) - _est_tokens(curr_msg.get("content", "")))
+    kept_mid: List[Dict[str, str]] = []
+    for m in reversed(messages[1:-1]):
+        cost = _est_tokens(m.get("content", ""))
+        if cost <= budget:
+            kept_mid.append(m)
+            budget -= cost
+        else:
+            break
+    kept_mid.reverse()
+    return [sys_msg, *kept_mid, curr_msg]
 
 
 class LocalLlamaEngine:
@@ -90,24 +118,68 @@ class LocalLlamaEngine:
         messages: List[Dict[str, str]],
         max_tokens: int = 120,
         temperature: float = 0.68,
+        target_lang: str = "en",
     ) -> Optional[str]:
-        """Run pure ChatML friend conversation without JSON schema bias."""
+        """Run ChatML friend conversation offline on Qwen3-4B (with optional Groq boost only for non-English if key is configured)."""
+        trimmed = _trim_messages_to_budget(messages)
+        if target_lang in {"ta", "te", "hi"} and settings.groq_api_key:
+            cloud_reply = self._try_groq_multilingual(trimmed, max_tokens=max_tokens, temperature=temperature)
+            if cloud_reply:
+                return cloud_reply
         if not self.warmup():
             return None
-        with self._lock:
-            try:
-                resp = self._llm.create_chat_completion(
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=0.92,
-                    repeat_penalty=1.12,
-                )
-                raw = (resp["choices"][0]["message"]["content"] or "").strip()
-                return re.sub(r"<think>[\s\S]*?</think>", "", raw).strip() or None
-            except Exception as exc:
-                print(f"[!] Local LLM natural chat error: {exc}")
+        if not self._lock.acquire(timeout=15.0):
+            return None
+        try:
+            resp = self._llm.create_chat_completion(
+                messages=trimmed,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=0.92,
+                repeat_penalty=1.12,
+            )
+            raw = (resp["choices"][0]["message"]["content"] or "").strip()
+            return re.sub(r"<think>[\s\S]*?</think>", "", raw).strip() or None
+        except Exception as exc:
+            print(f"[!] Local LLM natural chat error: {exc}")
+            return None
+        finally:
+            self._lock.release()
+
+    def _try_groq_multilingual(
+        self,
+        messages: List[Dict[str, str]],
+        max_tokens: int = 180,
+        temperature: float = 0.7,
+    ) -> Optional[str]:
+        """Optional free Groq API helper exclusively for colloquial Telugu/Tamil/Hindi when online."""
+        api_key = (settings.groq_api_key or "").strip()
+        if not api_key:
+            return None
+        try:
+            model_id = (settings.groq_model or "qwen/qwen3.8-27b").strip()
+            r = httpx.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "ArogyaCompanion/1.0",
+                },
+                json={
+                    "model": model_id,
+                    "messages": messages,
+                    "max_tokens": max(160, int(max_tokens)),
+                    "temperature": temperature,
+                },
+                timeout=6.0,
+            )
+            if r.status_code != 200:
                 return None
+            data = r.json()
+            txt = (data["choices"][0]["message"].get("content") or "").strip()
+            return re.sub(r"<think>[\s\S]*?</think>", "", txt).strip() or None
+        except Exception:
+            return None
 
     def generate_json_chat(
         self,
@@ -121,25 +193,31 @@ class LocalLlamaEngine:
         if not self.warmup():
             return None
 
-        chat_messages = messages or [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_prompt},
-        ]
+        chat_messages = _trim_messages_to_budget(
+            messages
+            or [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_prompt},
+            ]
+        )
 
-        with self._lock:
-            try:
-                resp = self._llm.create_chat_completion(
-                    messages=chat_messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=0.9,
-                    repeat_penalty=1.08,
-                )
-                raw = (resp["choices"][0]["message"]["content"] or "").strip()
-                return self._parse_json_payload(raw)
-            except Exception as exc:
-                print(f"[!] Local LLM JSON generation error: {exc}")
-                return None
+        if not self._lock.acquire(timeout=15.0):
+            return None
+        try:
+            resp = self._llm.create_chat_completion(
+                messages=chat_messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=0.9,
+                repeat_penalty=1.08,
+            )
+            raw = (resp["choices"][0]["message"]["content"] or "").strip()
+            return self._parse_json_payload(raw)
+        except Exception as exc:
+            print(f"[!] Local LLM JSON generation error: {exc}")
+            return None
+        finally:
+            self._lock.release()
 
     def stream_voice_tokens(
         self,
@@ -148,17 +226,29 @@ class LocalLlamaEngine:
         max_tokens: int = 110,
         temperature: float = 0.5,
         messages: Optional[List[Dict[str, str]]] = None,
+        target_lang: str = "en",
     ) -> Generator[str, None, None]:
         """Yield spoken tokens progressively for sub-second voice clause slicing."""
+        chat_messages = _trim_messages_to_budget(
+            messages
+            or [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_prompt},
+            ]
+        )
+
+        if target_lang in {"ta", "te", "hi"} and settings.groq_api_key:
+            cloud_reply = self._try_groq_multilingual(chat_messages, max_tokens=max(max_tokens, 160), temperature=temperature)
+            if cloud_reply:
+                yield cloud_reply
+                return
+
         if not self.warmup():
             return
 
-        chat_messages = messages or [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_prompt},
-        ]
-
-        with self._lock:
+        if not self._lock.acquire(timeout=15.0):
+            return
+        try:
             stream = self._llm.create_chat_completion(
                 messages=chat_messages,
                 max_tokens=max_tokens,
@@ -180,6 +270,10 @@ class LocalLlamaEngine:
                     continue
                 if not in_think:
                     yield delta
+        except Exception as exc:
+            print(f"[!] Local LLM stream error: {exc}")
+        finally:
+            self._lock.release()
 
     @staticmethod
     def _parse_json_payload(raw: str) -> Optional[Dict[str, Any]]:

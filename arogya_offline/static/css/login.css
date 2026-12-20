@@ -174,3 +174,11 @@ body {
     .sliding-card:not(.is-signup) .form-panel-signup { display: none; }
     .sliding-card.is-signup .form-panel-login { display: none; }
 }
+
+@media (max-width: 480px) {
+    html, body { max-width: 100vw; overflow-x: hidden; }
+    .login-page-nav { padding: 10px 12px; gap: 8px; flex-wrap: wrap; }
+    .login-stage-container { padding: 12px; }
+    .sliding-card { border-radius: 16px; }
+    .form-panel { padding: 20px 14px; }
+}
