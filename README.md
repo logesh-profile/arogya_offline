@@ -16,7 +16,7 @@
 
 ---
 
-## Scope Overview (R2–R5 & NFR)
+## Scope Overview (R1–R5 & NFR)
 
 > **Submitted Scope:** Full implementation and verification of **R2, R3, R4, R5, and NFR** *(R1 contactless camera/radar vital signs intentionally omitted as scoped)*. All models, databases, and vector stores run **locally on the laptop/desktop host** inside per-user isolated SQLite vaults.
 
